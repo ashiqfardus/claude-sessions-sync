@@ -480,11 +480,12 @@ func (u *uiServer) idle() bool {
 
 // stopSoon stops the panel now, or when the running job ends, and gives that job.
 // Runner.Close decides and refuses every later job in one step, so no job starts once
-// the panel is stopping (Ruling P22). A job that started just after an idle check is
-// waited for like any other.
+// the panel is stopping (Ruling P22), and drops the waiting ones. A job that started
+// just after an idle check is waited for like any other.
 func (u *uiServer) stopSoon() *panel.Job {
 	removePanelFile(u.root, u.ownPanelFile()) // the next `ui` starts a new panel, not a tab on this one
-	j := u.jobs.Close()
+	// shortcut: the dropped jobs go unnamed; name them once /api/stop answers with them.
+	j, _ := u.jobs.Close()
 	if j == nil {
 		u.stopOnce.Do(func() { close(u.stop) })
 		return nil

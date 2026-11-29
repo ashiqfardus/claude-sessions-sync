@@ -614,8 +614,9 @@ func mapsEqual(a, b map[string]string) bool {
 	return true
 }
 
-// Two tabs, or a double click: a second POST while a job runs gets 409 and starts
-// nothing, so a conversation is deleted, and recorded, once.
+// Two tabs, or a double click: a second POST of the same request while it runs joins
+// that job, so a conversation is deleted, and recorded, once. Another request is
+// accepted too, and waits its turn.
 func TestDoubleSubmitStartsOneJob(t *testing.T) {
 	isolateUI(t)
 	t.Setenv("CLAUDE_SESSIONS_MACHINE", "LAP-1")
@@ -647,30 +648,32 @@ func TestDoubleSubmitStartsOneJob(t *testing.T) {
 	}
 	wg.Wait()
 	close(answers)
-	var codes []int
-	var id string
-	for a := range answers {
-		codes = append(codes, a.code)
-		switch a.code {
-		case http.StatusOK:
-			var started struct{ ID string }
-			if err := json.Unmarshal([]byte(a.body), &started); err != nil {
-				t.Fatal(err)
-			}
-			id = started.ID
-		case http.StatusConflict:
-			if want := `{"error":"Another action is running: Delete old conversations. It will finish first."}`; strings.TrimSpace(a.body) != want {
-				t.Errorf("409 said %s, want %s", a.body, want)
-			}
+	resp, other := postRun(t, u, cookie, "config", `{"action": "show"}`)
+	var ids []string
+	for _, a := range []answer{<-answers, <-answers, {resp.StatusCode, other}} {
+		var started struct{ ID string }
+		if a.code != http.StatusOK || json.Unmarshal([]byte(a.body), &started) != nil || started.ID == "" {
+			t.Errorf("a POST gave %d %s, want 200 and an id", a.code, a.body)
 		}
+		ids = append(ids, started.ID)
 	}
-	sort.Ints(codes)
-	if !slices.Equal(codes, []int{http.StatusOK, http.StatusConflict}) {
-		t.Fatalf("two POSTs gave %v, want one 200 and one 409", codes)
+	waiting := u.jobs.Get(ids[2])
+	if waiting == nil || waiting.Summary().State != "waiting" {
+		t.Errorf("config show (job %q) is not waiting while prune runs", ids[2])
 	}
 	lock.Release()
-	if st := u.jobs.Get(id).Wait(); !st.OK {
-		t.Fatalf("the prune failed: %s\n%s", st.Error, strings.Join(st.Lines, "\n"))
+	if t.Failed() {
+		t.FailNow()
+	}
+	if ids[0] != ids[1] || ids[2] == ids[0] {
+		t.Fatalf("the POSTs gave jobs %v, want the prunes to share one and config its own", ids)
+	}
+	pruned := u.jobs.Get(ids[0]).Wait()
+	if !pruned.OK {
+		t.Fatalf("the prune failed: %s\n%s", pruned.Error, strings.Join(pruned.Lines, "\n"))
+	}
+	if st := waiting.Wait(); !st.OK || !st.EndedAt.After(*pruned.EndedAt) {
+		t.Errorf("config show ended as %+v, want done after the prune", st.Summary)
 	}
 	var list struct{ Entries []archive.DeletedEntry }
 	if err := json.Unmarshal([]byte(mustReadFile(t, filepath.Join(archive.DeletedDir(e.dest), "LAP-1.json"))), &list); err != nil {
@@ -678,9 +681,6 @@ func TestDoubleSubmitStartsOneJob(t *testing.T) {
 	}
 	if len(list.Entries) != 1 || list.Entries[0].ID != pWeb2 {
 		t.Errorf("the deleted list holds %+v, want %s once", list.Entries, pWeb2)
-	}
-	if u.jobs.Get("2") != nil {
-		t.Error("the second POST started a job")
 	}
 }
 

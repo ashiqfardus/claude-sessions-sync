@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -214,7 +215,7 @@ func blockingJob(t *testing.T, u *uiServer, label string) func() {
 	release := make(chan struct{})
 	var once sync.Once
 	free := func() { once.Do(func() { close(release) }) }
-	if _, err := u.jobs.Start("push", label, func(io.Writer) (any, error) { <-release; return nil, nil }); err != nil {
+	if _, err := u.jobs.Start("push", label, nil, func(context.Context, io.Writer) (any, error) { <-release; return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
 	return free
@@ -527,7 +528,7 @@ func TestStopWaitsForTheJob(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &st); err != nil || !st.Stopping || st.Job == nil || st.Job.Label != "Back up now" {
 		t.Errorf("/api/state while stopping: %s", body)
 	}
-	if _, err := u.jobs.Start("push", "Back up now", func(io.Writer) (any, error) { return nil, nil }); !errors.Is(err, panel.ErrClosed) {
+	if _, err := u.jobs.Start("push", "Back up now", nil, func(context.Context, io.Writer) (any, error) { return nil, nil }); !errors.Is(err, panel.ErrClosed) {
 		t.Errorf("a job started after Stop: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -563,7 +564,7 @@ func TestStopWhenIdleStopsNow(t *testing.T) {
 func TestUIStateCarriesNoJobLog(t *testing.T) {
 	u := newTestUI(t, uiOpts{NoOpen: true})
 	wrote, release := make(chan struct{}), make(chan struct{})
-	if _, err := u.jobs.Start("push", "Back up now", func(log io.Writer) (any, error) {
+	if _, err := u.jobs.Start("push", "Back up now", nil, func(_ context.Context, log io.Writer) (any, error) {
 		for i := 0; i < 5000; i++ {
 			fmt.Fprintf(log, "%0100d\n", i)
 		}
@@ -578,7 +579,8 @@ func TestUIStateCarriesNoJobLog(t *testing.T) {
 	cookie := login(t, u)
 	<-wrote
 
-	const job = `{"id":"1","action":"push","label":"Back up now","running":true}`
+	b, _ := json.Marshal(u.jobs.Get("1").Summary()) // the job's state, place and times, no lines
+	job := string(b)
 	if _, body := send(t, u, http.MethodGet, u.url("/api/jobs/current"), cookie); strings.TrimSpace(body) != job {
 		t.Errorf("/api/jobs/current = %.200s, want %s", body, job)
 	}

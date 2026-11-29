@@ -2,6 +2,7 @@ package panel
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,10 +16,23 @@ import (
 )
 
 var (
-	// ErrBusy is Start's answer while a job runs.
-	ErrBusy = errors.New("another action is running")
 	// ErrClosed is Start's answer after Close.
 	ErrClosed = errors.New("the panel is stopping")
+	// ErrNotFound is Remove's answer for a job not in line: unknown, or ended.
+	ErrNotFound = errors.New("the job is not in line")
+	// ErrStarted is Remove's answer for a running job: actions have no safe cancel.
+	ErrStarted = errors.New("the job has started")
+)
+
+// A job's states. A waiting job is in line. The current job is running, or blocked:
+// waiting for something outside the line, such as the archive lock.
+const (
+	stateWaiting = "waiting"
+	stateBlocked = "blocked"
+	stateRunning = "running"
+	stateDone    = "done"
+	stateFailed  = "failed"
+	stateRemoved = "removed"
 )
 
 const (
@@ -30,27 +44,44 @@ const (
 
 var jobPingEvery = 15 * time.Second // a var so a test can shorten it
 
-// State is a job as the page sees it.
-type State struct {
-	ID      string   `json:"id"`
-	Action  string   `json:"action"`
-	Label   string   `json:"label"`
-	Running bool     `json:"running"`
-	OK      bool     `json:"ok"`
-	Result  any      `json:"result"`
-	Error   string   `json:"error"`
-	Lines   []string `json:"lines"`
+// Func is a job's work. Its ctx is cancelled when the job is removed or dropped while
+// blocked.
+type Func func(ctx context.Context, log io.Writer) (any, error)
+
+// Summary is a job without its log or result, for views polled often: the log comes
+// from ServeEvents, the result from its done event (Ruling P47).
+type Summary struct {
+	ID       string          `json:"id"`
+	Action   string          `json:"action"`
+	Label    string          `json:"label"`
+	Running  bool            `json:"running"` // running or blocked
+	State    string          `json:"state"`
+	Position int             `json:"position"` // 0 for the current job, n for the nth waiting one
+	Wait     string          `json:"wait,omitempty"`
+	OK       bool            `json:"ok"`
+	Error    string          `json:"error,omitempty"`
+	Body     json.RawMessage `json:"body,omitempty"`
+	QueuedAt time.Time       `json:"queuedAt"`
+	EndedAt  *time.Time      `json:"endedAt,omitempty"`
 }
 
-// Runner runs one job at a time and keeps the last few.
+// State is a job as the page sees it: its summary, result and log.
+type State struct {
+	Summary
+	Result any      `json:"result"`
+	Lines  []string `json:"lines"`
+}
+
+// Runner runs one job at a time, first in first out, and keeps the last few ended.
 type Runner struct {
 	plain func(error) string
 	logf  func(string, ...any)
 
 	mu     sync.Mutex
 	seq    int
-	cur    *Job
-	jobs   []*Job // oldest first
+	cur    *Job   // running or blocked, or removed while blocked and its fn not yet back
+	line   []*Job // waiting, oldest first
+	ended  []*Job // the last jobsKept ended, oldest first
 	closed bool
 
 	flushFailed sync.Once // a writer that cannot flush fails every request alike
@@ -65,14 +96,21 @@ func NewRunner(plain func(error) string, logf func(string, ...any)) *Runner {
 // Job is one run of an action, with its log.
 type Job struct {
 	id, action, label string
+	body              json.RawMessage
+	fn                Func
+	queuedAt          time.Time
 
 	mu       sync.Mutex
+	state    string
+	position int
+	wait     string
+	cancel   context.CancelFunc // set when the job becomes current
+	endedAt  *time.Time
 	lines    []string // a ring of the last jobLinesKept lines
 	total    int      // lines ever written; line n (from 1) is lines[(n-1)%jobLinesKept]
 	partial  []byte   // text not yet ended by \n or \r
 	progress []progressText
 	progN    int // progress texts ever written
-	running  bool
 	ok       bool
 	result   any
 	errText  string
@@ -90,30 +128,71 @@ type jobLog struct{ j *Job }
 
 func (l jobLog) Write(p []byte) (int, error) { return l.j.write(p) }
 
-// Start runs fn as a job. While another job runs it returns ErrBusy, and the job
-// returned is the running one. After Close it returns nil and ErrClosed.
-func (r *Runner) Start(action, label string, fn func(log io.Writer) (any, error)) (*Job, error) {
+// Start puts fn in line as a job, which runs once the jobs before it have ended. The
+// same action with equal body bytes as a waiting or current job gives that job, so a
+// double click or a second tab runs it once. After Close it returns nil and ErrClosed.
+// fn may run before Start returns: a fn that needs its own job must wait for it.
+func (r *Runner) Start(action, label string, body json.RawMessage, fn Func) (*Job, error) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		body = nil // the same request as none, and a Summary could not encode it
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
 		return nil, ErrClosed
 	}
-	if r.cur != nil {
-		return r.cur, ErrBusy
+	if j := r.cur; j != nil && j.is(action, body) && j.Summary().Running {
+		return j, nil
+	}
+	for _, j := range r.line {
+		if j.is(action, body) {
+			return j, nil
+		}
 	}
 	r.seq++
-	j := &Job{id: strconv.Itoa(r.seq), action: action, label: label, running: true,
+	j := &Job{id: strconv.Itoa(r.seq), action: action, label: label, body: body, fn: fn,
+		queuedAt: time.Now(), state: stateWaiting, position: len(r.line) + 1,
 		changed: make(chan struct{}), done: make(chan struct{})}
-	r.cur = j
-	r.jobs = append(r.jobs, j)
-	if len(r.jobs) > jobsKept {
-		r.jobs = append([]*Job(nil), r.jobs[1:]...)
-	}
-	go r.run(j, fn)
+	r.line = append(r.line, j)
+	r.next()
 	return j, nil
 }
 
-func (r *Runner) run(j *Job, fn func(io.Writer) (any, error)) {
+func (j *Job) is(action string, body json.RawMessage) bool {
+	return j.action == action && bytes.Equal(j.body, body)
+}
+
+// next makes the head of the line current when no job is. r.mu is held.
+func (r *Runner) next() {
+	if r.cur != nil || len(r.line) == 0 {
+		return
+	}
+	j := r.line[0]
+	r.line = append(r.line[:0:0], r.line[1:]...)
+	ctx, cancel := context.WithCancel(context.Background())
+	j.mu.Lock()
+	j.state, j.position, j.cancel = stateRunning, 0, cancel
+	j.notify()
+	j.mu.Unlock()
+	r.cur = j
+	r.renumber()
+	go r.run(ctx, j)
+}
+
+// renumber gives each waiting job its place, and tells its viewers when it moved.
+// r.mu is held.
+func (r *Runner) renumber() {
+	for i, j := range r.line {
+		j.mu.Lock()
+		if j.position != i+1 {
+			j.position = i + 1
+			j.notify()
+		}
+		j.mu.Unlock()
+	}
+}
+
+func (r *Runner) run(ctx context.Context, j *Job) {
 	var res any
 	var err error
 	var stack []byte
@@ -123,7 +202,7 @@ func (r *Runner) run(j *Job, fn func(io.Writer) (any, error)) {
 				err, stack = fmt.Errorf("panicked: %v", p), debug.Stack()
 			}
 		}()
-		res, err = fn(jobLog{j})
+		res, err = j.fn(ctx, jobLog{j})
 	}()
 	text := ""
 	if stack != nil {
@@ -135,74 +214,222 @@ func (r *Runner) run(j *Job, fn func(io.Writer) (any, error)) {
 		text = r.plain(err)
 	}
 
-	// Under both locks, so whoever sees the job done also finds the runner free.
+	// Under both locks, so whoever sees the job done also finds it out of the runner.
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cur = nil
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	if len(j.partial) > 0 {
 		j.addLine(clipText(j.partial))
 		j.partial = nil
 	}
-	j.running, j.ok, j.result, j.errText = false, err == nil, res, text
+	switch {
+	case j.state == stateRemoved && err != nil: // removed while blocked: fn gave up on its ctx
+		text = ""
+	case err != nil:
+		j.state = stateFailed
+	default:
+		j.state = stateDone
+	}
+	j.ok, j.result, j.errText = err == nil, res, text
+	j.end()
+	j.mu.Unlock()
+	j.cancel()
+	r.keep(j)
+	r.next()
+}
+
+// end marks the job ended. j.mu is held.
+func (j *Job) end() {
+	now := time.Now()
+	j.endedAt, j.position, j.wait = &now, 0, ""
 	j.notify()
 	close(j.done)
 }
 
-// Close refuses every later Start and gives the running job, or nil, so the
-// panel can stop now or after that job.
-func (r *Runner) Close() *Job {
+// keep files an ended job, dropping the oldest ended past jobsKept. A job waiting or
+// current is never among them. r.mu is held.
+func (r *Runner) keep(j *Job) {
+	r.ended = append(r.ended, j)
+	if len(r.ended) > jobsKept {
+		r.ended = append([]*Job(nil), r.ended[len(r.ended)-jobsKept:]...)
+	}
+}
+
+// drop ends a waiting job, taken out of line, as removed. r.mu is held.
+func (r *Runner) drop(j *Job) {
+	j.mu.Lock()
+	j.state = stateRemoved
+	j.end()
+	j.mu.Unlock()
+	r.keep(j)
+}
+
+// removeBlocked marks a blocked job removed and cancels its ctx; it ends when its fn
+// returns. j.mu is held.
+func (j *Job) removeBlocked() {
+	j.state, j.wait = stateRemoved, ""
+	j.cancel()
+	j.notify()
+}
+
+// Remove takes a waiting job out of line, or drops a blocked one by cancelling its
+// ctx. A running job runs to its end: ErrStarted. An unknown or ended one gives
+// ErrNotFound.
+func (r *Runner) Remove(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, j := range r.line {
+		if j.id == id {
+			r.line = append(r.line[:i:i], r.line[i+1:]...)
+			r.drop(j)
+			r.renumber()
+			return nil
+		}
+	}
+	if j := r.cur; j != nil && j.id == id {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		switch j.state {
+		case stateBlocked:
+			j.removeBlocked()
+			return nil
+		case stateRunning:
+			return ErrStarted
+		}
+	}
+	return ErrNotFound
+}
+
+// Close refuses every later Start and drops the jobs that have changed nothing: the
+// waiting ones, and a blocked current one. It gives the running job, or nil, so the
+// panel can stop now or after that job, and the dropped ones, to name them.
+func (r *Runner) Close() (running *Job, dropped []*Job) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
-	return r.cur
+	if j := r.cur; j != nil {
+		j.mu.Lock()
+		switch j.state {
+		case stateRunning:
+			running = j
+		case stateBlocked:
+			j.removeBlocked()
+			dropped = append(dropped, j)
+		}
+		j.mu.Unlock()
+	}
+	for _, j := range r.line {
+		r.drop(j)
+		dropped = append(dropped, j)
+	}
+	r.line = nil
+	return running, dropped
 }
 
-func (r *Runner) Busy() bool { return r.Current() != nil }
+// Busy reports a job current or waiting.
+func (r *Runner) Busy() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cur != nil || len(r.line) > 0
+}
 
-// Current is the running job, or nil.
+// Current is the running or blocked job, or nil.
 func (r *Runner) Current() *Job {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.cur
 }
 
-// Get finds one of the last jobsKept jobs, or gives nil.
+// Queue is the current job, then the waiting ones in order.
+func (r *Runner) Queue() []Summary {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := []Summary{}
+	if r.cur != nil {
+		if s := r.cur.Summary(); s.State != stateRemoved { // removed while blocked: out of line
+			out = append(out, s)
+		}
+	}
+	for _, j := range r.line {
+		out = append(out, j.Summary())
+	}
+	return out
+}
+
+// Recent is up to n ended jobs, newest first.
+func (r *Runner) Recent(n int) []Summary {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := []Summary{}
+	for i := len(r.ended) - 1; i >= 0 && len(out) < n; i-- {
+		out = append(out, r.ended[i].Summary())
+	}
+	return out
+}
+
+// Get finds a current or waiting job, or one of the last jobsKept ended, or gives nil.
 func (r *Runner) Get(id string) *Job {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, j := range r.jobs {
-		if j.id == id {
-			return j
+	if r.cur != nil && r.cur.id == id {
+		return r.cur
+	}
+	for _, list := range [][]*Job{r.line, r.ended} {
+		for _, j := range list {
+			if j.id == id {
+				return j
+			}
 		}
 	}
 	return nil
 }
 
+// Block marks the running job as waiting for something outside the line, which text
+// names. It stays at the head of the line; Remove and Close drop it by cancelling its
+// ctx.
+func (j *Job) Block(text string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.live() {
+		j.state, j.wait = stateBlocked, text
+		j.notify()
+	}
+}
+
+// Unblock marks a blocked job running again. A job removed while blocked stays
+// removed, so its fn checks ctx after Unblock, before it changes anything.
+func (j *Job) Unblock() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.state == stateBlocked {
+		j.state, j.wait = stateRunning, ""
+		j.notify()
+	}
+}
+
+// live reports a job whose fn runs and may write: running or blocked. j.mu is held.
+func (j *Job) live() bool { return j.state == stateRunning || j.state == stateBlocked }
+
 func (j *Job) State() State {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	lines, _ := j.linesAfter(0)
-	return State{ID: j.id, Action: j.action, Label: j.label, Running: j.running,
-		OK: j.ok, Result: j.result, Error: j.errText, Lines: lines}
+	return State{Summary: j.summary(), Result: j.result, Lines: lines}
 }
 
-// Summary is a job without its log or result, for views polled often: the log comes
-// from ServeEvents, the result from its done event (Ruling P47).
-type Summary struct {
-	ID      string `json:"id"`
-	Action  string `json:"action"`
-	Label   string `json:"label"`
-	Running bool   `json:"running"`
-}
-
-// Summary copies no lines, so it holds the job's lock only to read one bool.
+// Summary copies no lines, so it holds the job's lock only briefly.
 func (j *Job) Summary() Summary {
 	j.mu.Lock()
-	running := j.running
-	j.mu.Unlock()
-	return Summary{ID: j.id, Action: j.action, Label: j.label, Running: running}
+	defer j.mu.Unlock()
+	return j.summary()
+}
+
+// summary is Summary with j.mu held.
+func (j *Job) summary() Summary {
+	return Summary{ID: j.id, Action: j.action, Label: j.label, Running: j.live(),
+		State: j.state, Position: j.position, Wait: j.wait, OK: j.ok, Error: j.errText,
+		Body: j.body, QueuedAt: j.queuedAt, EndedAt: j.endedAt}
 }
 
 // Label needs no lock: it never changes.
@@ -218,7 +445,7 @@ func (j *Job) Wait() State {
 func (j *Job) write(p []byte) (int, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if !j.running {
+	if !j.live() {
 		return len(p), nil // a goroutine fn left behind; the log is closed
 	}
 	for rest := p; ; {
@@ -297,8 +524,9 @@ func (j *Job) notify() {
 	j.changed = make(chan struct{})
 }
 
-// ServeEvents streams job ?id= as server-sent events: the stored lines after
-// Last-Event-ID, then live lines and progress, then done.
+// ServeEvents streams job ?id= as server-sent events: its place in line while it waits
+// or is blocked, the stored lines after Last-Event-ID, then live lines and progress,
+// then done.
 func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 	j := r.Get(req.URL.Query().Get("id"))
 	if j == nil {
@@ -310,7 +538,7 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 	// Progress before the connection is history, except the latest of a job still
 	// running: a screen opened mid-job shows where it is now, not nothing until the next.
 	progN := j.progN
-	if j.running && progN > 0 && len(j.progress) > 0 {
+	if j.live() && progN > 0 && len(j.progress) > 0 {
 		progN--
 	}
 	j.mu.Unlock()
@@ -327,6 +555,11 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 	ping := time.NewTicker(jobPingEvery)
 	defer ping.Stop()
 
+	type place struct {
+		Position int    `json:"position"`
+		Wait     string `json:"wait,omitempty"`
+	}
+	sent := place{Position: -1}
 	var buf bytes.Buffer
 	for {
 		buf.Reset()
@@ -338,7 +571,8 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 			progress = append(progress, j.progress[max(skip, 0):]...)
 		}
 		progN = j.progN
-		running, changed := j.running, j.changed
+		ended, changed := j.endedAt != nil, j.changed
+		inLine, at := j.state == stateWaiting || j.state == stateBlocked, place{j.position, j.wait}
 		done := struct {
 			OK     bool   `json:"ok"`
 			Result any    `json:"result"`
@@ -346,6 +580,11 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 		}{j.ok, j.result, j.errText}
 		j.mu.Unlock()
 
+		if inLine && at != sent {
+			data, _ := json.Marshal(at) // an int and a string always marshal
+			fmt.Fprintf(&buf, "event: waiting\ndata: %s\n\n", data)
+			sent = at
+		}
 		for i, line := range lines {
 			for len(progress) > 0 && progress[0].after < first+i {
 				writeEvent(&buf, "progress", "", progress[0].text)
@@ -356,7 +595,7 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 		for _, p := range progress {
 			writeEvent(&buf, "progress", "", p.text)
 		}
-		if !running {
+		if ended {
 			data, err := json.Marshal(done)
 			if err != nil {
 				r.logf("PANEL: %s: result: %v", j.action, err)
@@ -370,7 +609,7 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 				return
 			}
 		}
-		if !running {
+		if ended {
 			return
 		}
 

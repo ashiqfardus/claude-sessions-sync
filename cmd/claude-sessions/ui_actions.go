@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ashiqfardus/claude-sessions-sync/internal/panel"
 	"github.com/ashiqfardus/claude-sessions-sync/internal/render"
 	"github.com/ashiqfardus/claude-sessions-sync/internal/rewrite"
 )
@@ -21,7 +21,7 @@ import (
 // uiAction is one command the panel runs as a job. Run calls the command's runX, which
 // makes every check the CLI makes; decode refuses a body before any job starts.
 type uiAction struct {
-	Label   string // the job as the page names it: "Another action is running: <Label>."
+	Label   string // the job as the page names it: "Running: <Label>"
 	Changes bool   // a run that changed something writes a UI: line, which Activity shows
 	Run     func(u *uiServer, body json.RawMessage, s streams) (any, error)
 	decode  func(body json.RawMessage) error
@@ -342,7 +342,7 @@ func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 	if name == "push" && onlyLooks(name, body) {
 		label = "Preview backup" // the button's name: the rail says what is running
 	}
-	j, err := u.jobs.Start(name, label, func(log io.Writer) (any, error) {
+	j, err := u.jobs.Start(name, label, body, func(_ context.Context, log io.Writer) (any, error) {
 		defer u.dropCaches() // whatever it changed, even failing partway, shows on the next read
 		res, err := a.Run(u, body, streams{log, log})
 		if err == nil && a.Changes && !onlyLooks(name, body) {
@@ -352,11 +352,7 @@ func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 		}
 		return res, err
 	})
-	switch {
-	case errors.Is(err, panel.ErrBusy):
-		sendStatus(w, http.StatusConflict, map[string]string{"error": "Another action is running: " + j.Label() + ". It will finish first."})
-		return
-	case err != nil: // panel.ErrClosed: Stop was asked for (Ruling P22)
+	if err != nil { // ErrClosed, its only error: Stop was asked for (Ruling P22)
 		sendStatus(w, http.StatusConflict, map[string]string{"error": "The panel is stopping, so it starts nothing new."})
 		return
 	}

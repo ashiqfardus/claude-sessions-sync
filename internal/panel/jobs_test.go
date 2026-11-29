@@ -3,13 +3,16 @@ package panel
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -104,36 +107,408 @@ func subscribeJob(t *testing.T, srv *httptest.Server, j *Job, lastID string) *bu
 	return bufio.NewReader(resp.Body)
 }
 
-func TestRunnerOneAtATime(t *testing.T) {
-	r, _ := newJobRunner()
-	block := make(chan struct{})
-	a, err := r.Start("push", "Back up now", func(io.Writer) (any, error) { <-block; return nil, nil })
+// blocker starts a job that runs until the returned func is called, or the test ends.
+func blocker(t *testing.T, r *Runner, action, body string) (*Job, func()) {
+	t.Helper()
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	j, err := r.Start(action, action, json.RawMessage(body), func(context.Context, io.Writer) (any, error) { <-release; return nil, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
+	return j, free
+}
+
+// startSelf starts fn with its own job. fn reads j only once Start has returned, as a
+// fn that calls Block must: it may run before Start's caller has the job.
+func startSelf(t *testing.T, r *Runner, action string, fn func(j *Job, ctx context.Context) (any, error)) *Job {
+	t.Helper()
+	var j *Job
+	ready := make(chan struct{})
+	j, err := r.Start(action, action, nil, func(ctx context.Context, _ io.Writer) (any, error) { <-ready; return fn(j, ctx) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(ready)
+	return j
+}
+
+func quick(context.Context, io.Writer) (any, error) { return nil, nil }
+
+func TestQueueRunsInOrder(t *testing.T) {
+	r, _ := newJobRunner()
+	var mu sync.Mutex
+	var order []string
+	ends := func(name string) Func {
+		return func(context.Context, io.Writer) (any, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			order = append(order, name)
+			return nil, nil
+		}
+	}
+	release := make(chan struct{})
+	a, err := r.Start("push", "A", nil, func(ctx context.Context, log io.Writer) (any, error) { <-release; return ends("A")(ctx, log) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := r.Start("render", "B", nil, ends("B"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := r.Start("doctor", "C", nil, ends("C"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := a.Summary(); s.State != "running" || s.Position != 0 || !s.Running {
+		t.Fatalf("A is %+v, want running at 0", s)
+	}
+	for i, j := range []*Job{b, c} {
+		if s := j.Summary(); s.State != "waiting" || s.Position != i+1 || s.Running {
+			t.Fatalf("%s is %+v, want waiting at %d", s.Label, s, i+1)
+		}
+	}
 	if !r.Busy() || r.Current() != a {
-		t.Fatalf("Busy %v, Current %v: want the running job", r.Busy(), r.Current())
+		t.Fatalf("Busy %v, Current %v: want A", r.Busy(), r.Current())
 	}
-	busy, err := r.Start("render", "Rebuild pages", func(io.Writer) (any, error) { return nil, nil })
-	if !errors.Is(err, ErrBusy) || busy != a || busy.Label() != "Back up now" {
-		t.Fatalf("second Start: %v, %v: want ErrBusy and the running job", busy, err)
+	close(release)
+	c.Wait()
+	mu.Lock()
+	got := strings.Join(order, ",")
+	mu.Unlock()
+	if got != "A,B,C" {
+		t.Fatalf("ended in the order %s, want A,B,C", got)
 	}
-	close(block)
-	if st := a.Wait(); st.Running || !st.OK {
-		t.Fatalf("A ended as %+v", st)
+	for _, j := range []*Job{a, b, c} {
+		if s := j.Summary(); s.State != "done" || !s.OK || s.EndedAt == nil || s.QueuedAt.IsZero() {
+			t.Fatalf("%s ended as %+v", s.Label, s)
+		}
 	}
 	if r.Busy() || r.Current() != nil {
-		t.Fatal("still busy after A ended")
+		t.Fatal("still busy after C ended")
 	}
-	c, err := r.Start("render", "Rebuild pages", func(io.Writer) (any, error) { return "ok", nil })
-	if err != nil {
-		t.Fatalf("Start after A ended: %v", err)
-	}
-	if st := c.Wait(); !st.OK || st.Result != "ok" || st.Action != "render" || st.Label != "Rebuild pages" {
-		t.Fatalf("C ended as %+v", st)
-	}
-	if r.Get(a.State().ID) != a || r.Get(c.State().ID) != c || r.Get("nope") != nil {
+	if r.Get(a.Summary().ID) != a || r.Get(c.Summary().ID) != c || r.Get("nope") != nil {
 		t.Fatal("Get does not find the jobs by ID")
+	}
+}
+
+// Two tabs, or a double click: the same request at the same moment is one job, run once.
+func TestQueueDedupeConcurrent(t *testing.T) {
+	r, _ := newJobRunner()
+	release, ready := make(chan struct{}), make(chan struct{})
+	var ran atomic.Int32
+	got := make([]*Job, 20)
+	var wg sync.WaitGroup
+	for i := range got {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-ready
+			j, err := r.Start("clean", "x", json.RawMessage(`{"yes":true}`), func(context.Context, io.Writer) (any, error) {
+				ran.Add(1)
+				<-release
+				return nil, nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+			got[i] = j
+		}(i)
+	}
+	close(ready)
+	wg.Wait()
+	for i, j := range got {
+		if j == nil || j != got[0] {
+			t.Fatalf("Start %d gave job %v, want the first one's", i, j)
+		}
+	}
+	close(release)
+	got[0].Wait()
+	if n := ran.Load(); n != 1 {
+		t.Fatalf("fn ran %d times, want once", n)
+	}
+}
+
+func TestQueueDedupeDifferentBody(t *testing.T) {
+	r, _ := newJobRunner()
+	a, _ := blocker(t, r, "clean", `{"yes":false}`)
+	b, err := r.Start("clean", "x", json.RawMessage(`{"yes":true}`), quick)
+	if err != nil || b == a {
+		t.Fatalf("a different body gave %v, %v: want a new job", b, err)
+	}
+	if c, _ := r.Start("clean", "x", json.RawMessage(`{"yes":true}`), quick); c != b {
+		t.Fatal("the same body as a waiting job gave another job")
+	}
+	if d, _ := r.Start("prune", "x", json.RawMessage(`{"yes":true}`), quick); d == b {
+		t.Fatal("the same body for another action gave the same job")
+	}
+	if q := r.Queue(); len(q) != 3 {
+		t.Fatalf("the queue holds %d jobs, want 3", len(q))
+	}
+}
+
+func TestQueueRemoveWaiting(t *testing.T) {
+	r, _ := newJobRunner()
+	_, free := blocker(t, r, "push", "")
+	var ran atomic.Bool
+	b, _ := r.Start("render", "B", nil, func(context.Context, io.Writer) (any, error) { ran.Store(true); return nil, nil })
+	c, _ := r.Start("doctor", "C", nil, quick)
+	if err := r.Remove(b.Summary().ID); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	st := b.Wait()
+	if st.State != "removed" || st.OK || st.Running || st.Error != "" || st.EndedAt == nil {
+		t.Fatalf("B ended as %+v", st)
+	}
+	if q := r.Queue(); len(q) != 2 || q[1].ID != c.Summary().ID || q[1].Position != 1 {
+		t.Fatalf("queue %+v, want C moved up to 1", q)
+	}
+	free()
+	c.Wait()
+	if ran.Load() {
+		t.Fatal("a removed job ran")
+	}
+}
+
+func TestQueueRemoveRunning(t *testing.T) {
+	r, _ := newJobRunner()
+	a, _ := blocker(t, r, "push", "")
+	if err := r.Remove(a.Summary().ID); !errors.Is(err, ErrStarted) {
+		t.Fatalf("Remove of the running job: %v, want ErrStarted", err)
+	}
+	if s := a.Summary(); s.State != "running" {
+		t.Fatalf("A is %+v after a refused Remove", s)
+	}
+}
+
+func TestQueueRemoveUnknown(t *testing.T) {
+	r, _ := newJobRunner()
+	if err := r.Remove("nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Remove of an unknown id: %v, want ErrNotFound", err)
+	}
+	j, _ := r.Start("push", "x", nil, quick)
+	j.Wait()
+	if err := r.Remove(j.Summary().ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Remove of an ended job: %v, want ErrNotFound", err)
+	}
+}
+
+func TestQueueRemoveBlocked(t *testing.T) {
+	r, _ := newJobRunner()
+	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
+	defer srv.Close()
+	blocked := make(chan struct{})
+	j := startSelf(t, r, "push", func(j *Job, ctx context.Context) (any, error) {
+		j.Block("w")
+		close(blocked)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	<-blocked
+	if s := j.Summary(); s.State != "blocked" || s.Wait != "w" || !s.Running || s.Position != 0 {
+		t.Fatalf("blocked job is %+v", s)
+	}
+	br := subscribeJob(t, srv, j, "")
+	if e := readJobEvent(t, br); e != (jobEvent{"waiting", "", `{"position":0,"wait":"w"}`}) {
+		t.Fatalf("blocked job's first event %v", e)
+	}
+	if err := r.Remove(j.Summary().ID); err != nil {
+		t.Fatalf("Remove of a blocked job: %v", err)
+	}
+	st := j.Wait()
+	if st.State != "removed" || st.OK || st.Running || st.Error != "" {
+		t.Fatalf("blocked job ended as %+v", st)
+	}
+	if got := readJobEvents(t, br); len(got) != 1 || got[0] != (jobEvent{"done", "", `{"ok":false,"result":null,"error":""}`}) {
+		t.Fatalf("then %v, want done", got)
+	}
+	if r.Busy() {
+		t.Fatal("busy after the blocked job was removed")
+	}
+}
+
+func TestQueueUnblock(t *testing.T) {
+	r, _ := newJobRunner()
+	j := startSelf(t, r, "push", func(j *Job, _ context.Context) (any, error) {
+		j.Block("w")
+		j.Unblock()
+		return j.Summary(), nil
+	})
+	if s := j.Wait().Result.(Summary); s.State != "running" || s.Wait != "" || !s.Running {
+		t.Fatalf("after Unblock the job was %+v, want running", s)
+	}
+}
+
+// A remove that races the job's start: removed and not run, or refused and run.
+func TestQueueRemoveRacesStart(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		r, _ := newJobRunner()
+		if _, err := r.Start("push", "A", nil, quick); err != nil {
+			t.Fatal(err)
+		}
+		var ran atomic.Bool
+		b, err := r.Start("render", "B", nil, func(context.Context, io.Writer) (any, error) { ran.Store(true); return nil, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k := 0; k < i%10; k++ { // a little later each loop, so both outcomes happen
+			runtime.Gosched()
+		}
+		err = r.Remove(b.Summary().ID)
+		st := b.Wait()
+		switch {
+		case err == nil && st.State == "removed" && !ran.Load():
+		case err != nil && st.State == "done" && ran.Load():
+		default:
+			t.Fatalf("loop %d: Remove %v, B ended %s, ran %v", i, err, st.State, ran.Load())
+		}
+	}
+}
+
+func TestQueueCloseDropsWaiting(t *testing.T) {
+	r, _ := newJobRunner()
+	a, free := blocker(t, r, "push", "")
+	b, _ := r.Start("render", "B", nil, quick)
+	c, _ := r.Start("doctor", "C", nil, quick)
+	running, dropped := r.Close()
+	if running != a || len(dropped) != 2 || dropped[0] != b || dropped[1] != c {
+		t.Fatalf("Close gave %v, %v: want A, and B and C dropped", running, dropped)
+	}
+	for _, j := range dropped {
+		if s := j.Summary(); s.State != "removed" {
+			t.Fatalf("%s is %+v, want removed", s.Label, s)
+		}
+		j.Wait()
+	}
+	if _, err := r.Start("push", "x", nil, quick); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Start after Close: %v, want ErrClosed", err)
+	}
+	free()
+	if st := a.Wait(); st.State != "done" {
+		t.Fatalf("A ended as %+v", st)
+	}
+
+	// A blocked job has changed nothing yet: Close drops it too, and gives no running job.
+	r, _ = newJobRunner()
+	blocked := make(chan struct{})
+	h := startSelf(t, r, "push", func(j *Job, ctx context.Context) (any, error) {
+		j.Block("w")
+		close(blocked)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	<-blocked
+	w, _ := r.Start("render", "W", nil, quick)
+	if running, dropped := r.Close(); running != nil || len(dropped) != 2 || dropped[0] != h || dropped[1] != w {
+		t.Fatalf("Close with a blocked job gave %v, %v", running, dropped)
+	}
+	if st := h.Wait(); st.State != "removed" {
+		t.Fatalf("the blocked job ended as %+v", st)
+	}
+}
+
+// Trimming the kept jobs never drops one still waiting or running.
+func TestQueueTrimKeepsUnended(t *testing.T) {
+	r, _ := newJobRunner()
+	for i := 0; i < jobsKept; i++ { // the kept ended jobs are full
+		j, _ := r.Start("push", "x", nil, quick)
+		j.Wait()
+	}
+	blocked := make(chan struct{})
+	jobs := []*Job{startSelf(t, r, "push", func(j *Job, ctx context.Context) (any, error) {
+		j.Block("w")
+		close(blocked)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})}
+	<-blocked
+	for i := 0; i < 25; i++ {
+		j, err := r.Start("render", "x", json.RawMessage(fmt.Sprintf(`{"n":%d}`, i)), quick)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs = append(jobs, j)
+	}
+	check := func() {
+		t.Helper()
+		q := r.Queue()
+		if len(q) != len(jobs) {
+			t.Fatalf("the queue holds %d jobs, want %d", len(q), len(jobs))
+		}
+		for i, j := range jobs {
+			if r.Get(j.Summary().ID) != j || q[i].ID != j.Summary().ID || q[i].Position != i {
+				t.Fatalf("job %d: Get %v, queue %+v", i, r.Get(j.Summary().ID), q[i])
+			}
+		}
+	}
+	check()
+	if err := r.Remove(jobs[25].Summary().ID); err != nil { // one more ended job, so a trim
+		t.Fatal(err)
+	}
+	jobs = jobs[:25]
+	check()
+	if n := len(r.Recent(100)); n != jobsKept {
+		t.Fatalf("%d ended jobs kept, want %d", n, jobsKept)
+	}
+	r.Close()
+	jobs[0].Wait()
+}
+
+func TestQueueRecentNewestFirst(t *testing.T) {
+	r, _ := newJobRunner()
+	a, freeA := blocker(t, r, "push", "")
+	b, _ := r.Start("render", "B", nil, quick)
+	c, _ := r.Start("doctor", "C", nil, quick)
+	if got := r.Recent(10); got == nil || len(got) != 0 {
+		t.Fatalf("Recent before any end: %#v, want empty", got)
+	}
+	freeA()
+	c.Wait()
+	blocker(t, r, "clean", "")                                   // running
+	if _, err := r.Start("prune", "E", nil, quick); err != nil { // waiting
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, s := range r.Recent(10) {
+		ids = append(ids, s.ID)
+	}
+	want := []string{c.Summary().ID, b.Summary().ID, a.Summary().ID}
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("Recent gave %v, want %v", ids, want)
+	}
+	if got := r.Recent(2); len(got) != 2 || got[0].ID != want[0] {
+		t.Fatalf("Recent(2) gave %+v", got)
+	}
+}
+
+func TestServeEventsWaiting(t *testing.T) {
+	r, _ := newJobRunner()
+	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
+	defer srv.Close()
+	_, freeA := blocker(t, r, "push", "")
+	_, freeB := blocker(t, r, "render", "")
+	c, err := r.Start("doctor", "C", nil, func(_ context.Context, log io.Writer) (any, error) {
+		io.WriteString(log, "x\n")
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := subscribeJob(t, srv, c, "")
+	if e := readJobEvent(t, br); e != (jobEvent{"waiting", "", `{"position":2}`}) {
+		t.Fatalf("first event %v, want waiting at 2", e)
+	}
+	freeA()
+	if e := readJobEvent(t, br); e != (jobEvent{"waiting", "", `{"position":1}`}) {
+		t.Fatalf("after A %v, want waiting at 1", e)
+	}
+	freeB()
+	got := readJobEvents(t, br)
+	want := []jobEvent{{"line", "1", `"x"`}, {"done", "", `{"ok":true,"result":null,"error":""}`}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("then:\n got %v\nwant %v", got, want)
 	}
 }
 
@@ -142,7 +517,7 @@ func TestRunnerStreamsLinesInOrder(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
 	defer srv.Close()
 	release := make(chan struct{})
-	j, err := r.Start("push", "Back up now", func(log io.Writer) (any, error) {
+	j, err := r.Start("push", "Back up now", nil, func(_ context.Context, log io.Writer) (any, error) {
 		<-release
 		io.WriteString(log, "a\nb")
 		io.WriteString(log, "\n")
@@ -165,7 +540,7 @@ func TestRunnerReplaysForLateSubscriber(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
 	defer srv.Close()
 	wrote, release := make(chan struct{}), make(chan struct{})
-	j, err := r.Start("import", "Bring in work", func(log io.Writer) (any, error) {
+	j, err := r.Start("import", "Bring in work", nil, func(_ context.Context, log io.Writer) (any, error) {
 		io.WriteString(log, "one\ntwo\nthree\n")
 		close(wrote)
 		<-release
@@ -200,7 +575,7 @@ func TestRunnerProgressEvents(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
 	defer srv.Close()
 	release := make(chan struct{})
-	j, err := r.Start("clean", "Remove copies", func(log io.Writer) (any, error) {
+	j, err := r.Start("clean", "Remove copies", nil, func(_ context.Context, log io.Writer) (any, error) {
 		<-release
 		io.WriteString(log, "x 1/3\rx 2/3\r")
 		return nil, nil
@@ -225,7 +600,7 @@ func TestRunnerKeepsProgressInOrderWithLines(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
 	defer srv.Close()
 	release := make(chan struct{})
-	j, err := r.Start("clean", "Remove copies", func(log io.Writer) (any, error) {
+	j, err := r.Start("clean", "Remove copies", nil, func(_ context.Context, log io.Writer) (any, error) {
 		<-release
 		io.WriteString(log, "p1\rfirst\np2\rsecond\n")
 		return nil, nil
@@ -249,7 +624,7 @@ func TestRunnerRecoversPanic(t *testing.T) {
 	var gotErr string
 	rec := &jobLogRecorder{}
 	r := NewRunner(func(err error) string { gotErr = err.Error(); return jobPlainText }, rec.logf)
-	j, err := r.Start("prune", "Delete", func(io.Writer) (any, error) { panic("boom") })
+	j, err := r.Start("prune", "Delete", nil, func(context.Context, io.Writer) (any, error) { panic("boom") })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +638,7 @@ func TestRunnerRecoversPanic(t *testing.T) {
 	if !strings.Contains(rec.text(), "panicked: boom") {
 		t.Fatalf("the panic was not logged: %q", rec.text())
 	}
-	next, err := r.Start("push", "Back up now", func(io.Writer) (any, error) { return nil, nil })
+	next, err := r.Start("push", "Back up now", nil, func(context.Context, io.Writer) (any, error) { return nil, nil })
 	if err != nil {
 		t.Fatalf("Start after a panic: %v", err)
 	}
@@ -273,7 +648,7 @@ func TestRunnerRecoversPanic(t *testing.T) {
 func TestRunnerPlainErrorOnly(t *testing.T) {
 	r, rec := newJobRunner()
 	raw := "open /x/secret/y: permission denied"
-	j, err := r.Start("restore", "Restore", func(log io.Writer) (any, error) {
+	j, err := r.Start("restore", "Restore", nil, func(_ context.Context, log io.Writer) (any, error) {
 		io.WriteString(log, "working\n")
 		return nil, errors.New(raw)
 	})
@@ -298,7 +673,7 @@ func TestRunnerPlainErrorOnly(t *testing.T) {
 
 func TestRunnerKeepsTheLastLines(t *testing.T) {
 	r, _ := newJobRunner()
-	j, err := r.Start("push", "Back up now", func(log io.Writer) (any, error) {
+	j, err := r.Start("push", "Back up now", nil, func(_ context.Context, log io.Writer) (any, error) {
 		for i := 1; i <= 10001; i++ {
 			fmt.Fprintf(log, "l%d\n", i)
 		}
@@ -335,7 +710,7 @@ func TestRunnerKeepsTheLast20Jobs(t *testing.T) {
 	r, _ := newJobRunner()
 	var ids []string
 	for i := 0; i < 21; i++ {
-		j, err := r.Start("push", "Back up now", func(io.Writer) (any, error) { return nil, nil })
+		j, err := r.Start("push", "Back up now", nil, func(context.Context, io.Writer) (any, error) { return nil, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +724,7 @@ func TestRunnerKeepsTheLast20Jobs(t *testing.T) {
 func TestRunnerSurvivesADisconnectedBrowser(t *testing.T) {
 	r, _ := newJobRunner()
 	release := make(chan struct{})
-	j, err := r.Start("import", "Bring in work", func(log io.Writer) (any, error) {
+	j, err := r.Start("import", "Bring in work", nil, func(_ context.Context, log io.Writer) (any, error) {
 		<-release
 		io.WriteString(log, "still here\n")
 		return "done", nil
@@ -384,57 +759,52 @@ func TestRunnerSurvivesADisconnectedBrowser(t *testing.T) {
 	}
 }
 
-func TestRunnerConcurrentStartsRunOneJob(t *testing.T) {
+// Starts at the same moment, each a different request, all run, one at a time.
+func TestRunnerConcurrentStartsRunOneAtATime(t *testing.T) {
 	r, _ := newJobRunner()
-	block := make(chan struct{})
 	ready := make(chan struct{})
-	type started struct {
-		j   *Job
-		err error
-	}
-	results := make(chan started, 16)
+	var now atomic.Int32
+	var overlap atomic.Bool
+	got := make([]*Job, 16)
 	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
+	for i := range got {
 		wg.Add(1)
-		go func() {
+		go func(i int) {
 			defer wg.Done()
 			<-ready
-			j, err := r.Start("push", "Back up now", func(io.Writer) (any, error) { <-block; return nil, nil })
-			results <- started{j, err}
-		}()
+			j, err := r.Start("push", "Back up now", json.RawMessage(fmt.Sprintf(`{"n":%d}`, i)), func(context.Context, io.Writer) (any, error) {
+				if now.Add(1) > 1 {
+					overlap.Store(true)
+				}
+				time.Sleep(time.Millisecond)
+				now.Add(-1)
+				return nil, nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+			got[i] = j
+		}(i)
 	}
 	close(ready)
 	wg.Wait()
-	close(results)
-	var won *Job
-	var busy []*Job
-	for s := range results {
-		switch {
-		case s.err == nil && won == nil:
-			won = s.j
-		case errors.Is(s.err, ErrBusy):
-			busy = append(busy, s.j)
-		default:
-			t.Fatalf("Start: %v, %v (a second job started, or an unexpected error)", s.j, s.err)
+	seen := map[*Job]bool{}
+	for _, j := range got {
+		if st := j.Wait(); st.State != "done" {
+			t.Fatalf("job ended as %+v", st)
 		}
+		seen[j] = true
 	}
-	if won == nil || len(busy) != 15 {
-		t.Fatalf("won %v, %d busy: want one job and 15 ErrBusy", won, len(busy))
+	if len(seen) != 16 || overlap.Load() {
+		t.Fatalf("%d jobs, two at once %v: want 16, one at a time", len(seen), overlap.Load())
 	}
-	for _, j := range busy {
-		if j != won {
-			t.Fatal("ErrBusy did not return the running job")
-		}
-	}
-	close(block)
-	won.Wait()
 }
 
 func TestRunnerBoundsLongText(t *testing.T) {
 	r, _ := newJobRunner()
 	wrote, release := make(chan struct{}), make(chan struct{})
 	long := strings.Repeat("é", 1<<19) // 1 MiB, two bytes a rune
-	j, err := r.Start("push", "Back up now", func(log io.Writer) (any, error) {
+	j, err := r.Start("push", "Back up now", nil, func(_ context.Context, log io.Writer) (any, error) {
 		io.WriteString(log, long[:1<<19])
 		io.WriteString(log, long[1<<19:])
 		close(wrote)
@@ -475,7 +845,7 @@ func TestRunnerSkipsEmptyProgress(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
 	defer srv.Close()
 	release := make(chan struct{})
-	j, err := r.Start("clean", "Remove copies", func(log io.Writer) (any, error) {
+	j, err := r.Start("clean", "Remove copies", nil, func(_ context.Context, log io.Writer) (any, error) {
 		<-release
 		// clean's counter puts \r first
 		io.WriteString(log, "\rcomparing copies: 1/2")
@@ -499,7 +869,7 @@ func TestRunnerSkipsEmptyProgress(t *testing.T) {
 
 func TestRunnerLogsThePanicStack(t *testing.T) {
 	r, rec := newJobRunner()
-	j, err := r.Start("prune", "Delete", func(io.Writer) (any, error) { panic("boom") })
+	j, err := r.Start("prune", "Delete", nil, func(context.Context, io.Writer) (any, error) { panic("boom") })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +890,7 @@ func TestRunnerPingsAnIdleStream(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
 	defer srv.Close()
 	release := make(chan struct{})
-	j, err := r.Start("push", "Back up now", func(io.Writer) (any, error) { <-release; return nil, nil })
+	j, err := r.Start("push", "Back up now", nil, func(context.Context, io.Writer) (any, error) { <-release; return nil, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +912,7 @@ func TestRunnerPingsAnIdleStream(t *testing.T) {
 
 func TestRunnerFlushFailureIsLoggedOnce(t *testing.T) {
 	r, rec := newJobRunner()
-	j, err := r.Start("push", "Back up now", func(io.Writer) (any, error) { return nil, nil })
+	j, err := r.Start("push", "Back up now", nil, func(context.Context, io.Writer) (any, error) { return nil, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,30 +934,30 @@ func (n noFlushWriter) WriteHeader(code int)        { n.w.WriteHeader(code) }
 
 func TestRunnerCloseRefusesNewJobs(t *testing.T) {
 	r, _ := newJobRunner()
-	if r.Close() != nil {
-		t.Fatal("Close on an idle runner gave a job")
+	if running, dropped := r.Close(); running != nil || dropped != nil {
+		t.Fatalf("Close on an idle runner gave %v, %v", running, dropped)
 	}
-	if j, err := r.Start("push", "Back up now", func(io.Writer) (any, error) { return nil, nil }); !errors.Is(err, ErrClosed) || j != nil {
+	if j, err := r.Start("push", "Back up now", nil, func(context.Context, io.Writer) (any, error) { return nil, nil }); !errors.Is(err, ErrClosed) || j != nil {
 		t.Fatalf("Start after Close: %v, %v, want ErrClosed", j, err)
 	}
 
 	r, _ = newJobRunner()
 	block := make(chan struct{})
-	a, err := r.Start("import", "Bring in work", func(io.Writer) (any, error) { <-block; return nil, nil })
+	a, err := r.Start("import", "Bring in work", nil, func(context.Context, io.Writer) (any, error) { <-block; return nil, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := r.Close(); got != a {
+	if got, _ := r.Close(); got != a {
 		t.Fatalf("Close gave %v, want the running job", got)
 	}
-	if _, err := r.Start("push", "Back up now", func(io.Writer) (any, error) { return nil, nil }); !errors.Is(err, ErrClosed) {
+	if _, err := r.Start("push", "Back up now", nil, func(context.Context, io.Writer) (any, error) { return nil, nil }); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Start after Close during a job: %v, want ErrClosed", err)
 	}
 	close(block)
 	if st := a.Wait(); !st.OK {
 		t.Fatalf("the running job did not finish: %+v", st)
 	}
-	if _, err := r.Start("push", "Back up now", func(io.Writer) (any, error) { return nil, nil }); !errors.Is(err, ErrClosed) {
+	if _, err := r.Start("push", "Back up now", nil, func(context.Context, io.Writer) (any, error) { return nil, nil }); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Start after the job ended: %v, want ErrClosed", err)
 	}
 }
@@ -596,7 +966,7 @@ func TestRunnerCloseRefusesNewJobs(t *testing.T) {
 func TestJobSummaryHasNoLog(t *testing.T) {
 	r, _ := newJobRunner()
 	block := make(chan struct{})
-	j, err := r.Start("push", "Back up now", func(log io.Writer) (any, error) {
+	j, err := r.Start("push", "Back up now", nil, func(_ context.Context, log io.Writer) (any, error) {
 		fmt.Fprintln(log, "a line")
 		<-block
 		return "result", nil
@@ -604,8 +974,8 @@ func TestJobSummaryHasNoLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := j.Summary(), (Summary{ID: "1", Action: "push", Label: "Back up now", Running: true}); got != want {
-		t.Errorf("Summary during the job = %+v, want %+v", got, want)
+	if got := j.Summary(); got.ID != "1" || got.Action != "push" || got.Label != "Back up now" || !got.Running || got.State != "running" {
+		t.Errorf("Summary during the job = %+v", got)
 	}
 	close(block)
 	j.Wait()
@@ -621,7 +991,7 @@ func TestRunnerSendsTheLatestProgressToALateViewer(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
 	defer srv.Close()
 	written, release := make(chan struct{}), make(chan struct{})
-	j, err := r.Start("push", "Back up now", func(log io.Writer) (any, error) {
+	j, err := r.Start("push", "Back up now", nil, func(_ context.Context, log io.Writer) (any, error) {
 		io.WriteString(log, "copying conversations: 1/3\rcopying conversations: 2/3\r")
 		close(written)
 		<-release
