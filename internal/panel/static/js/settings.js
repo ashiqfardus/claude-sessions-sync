@@ -280,6 +280,7 @@ register('settings', {
       slot('left-out').replaceChildren(...(left.length ? left.flatMap((x, i) => [i ? ', ' : '', code(x)]) : ['none']))
 
       // Oldest first, as in the file and as the full check writes; the newest is in view.
+      firstLine = true // the next full check replaces this text
       pre.textContent = !log ? "The log can't be read right now." : log.length ? log.join('\n') : 'Nothing in the log yet.'
       setTimeout(() => { pre.scrollTop = pre.scrollHeight }) // after the router shows the screen
     }
@@ -390,7 +391,8 @@ register('settings', {
       [is('install'), slot('install'), 'Setting up automatic backup…', async () => { pendingEvery = null; toast('Set up automatic backup again. Restart Claude Code to use it.'); await reload(); loadHealth() }],
       [is('uninstall'), slot('uninstall'), 'Turning off automatic backup…', async () => { toast('Turned off automatic backup. Your archive is kept.'); await reload(); loadHealth() }],
       [is('import', (b) => b.profileOnly), slot('take-newer'), 'Taking the newer copies…', () => { toast('Took the newer copies. This computer\'s own copies stay in the archive.'); return reload() }],
-      [is('render'), slot('rebuild'), 'Rebuilding pages…', () => { toast('Updated the readable pages.'); return reload() }],
+      [is('render', (b) => b.force), slot('rebuild'), 'Rebuilding pages…', () => { toast('Updated the readable pages.'); return reload() }],
+      [is('render', (b) => !b.force), slot('change-left-out'), 'Updating the readable pages…', () => { toast('Updated which projects are left out of pages.'); return reload() }],
       [is('backup', (b) => b.dryRun), slot('backup-preview'), 'Counting…', showPreview, null, slot('backup-status')],
       [is('backup', (b) => !b.dryRun), slot('backup'), 'Creating the backup file…', showBackup, null, slot('backup-status')],
       [is('open-log'), slot('open-log'), 'Opening the log file…', null],
@@ -598,6 +600,7 @@ register('settings', {
     // The full check is doctor with every check, as a job (Ruling P54); its report shows
     // where the log was until the page is read again.
     slot('full-check').addEventListener('click', async (e) => {
+      firstLine = true
       const st = await run(e.currentTarget, 'doctor', {}, 'Running the full check…', { onLine: checkLine })
       if (st) checked(st)
     })
