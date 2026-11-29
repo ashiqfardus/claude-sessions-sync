@@ -20,7 +20,7 @@ const WHY = {
 // Projects nothing here matched: skipped until a folder is chosen for them.
 const MISSING = ['not found', 'ambiguous', 'mapped folder missing']
 const KINDS = ['preview', 'bring', 'restore-preview', 'restore']
-const JOB = 'cs.importJob' // this screen's running job and its kind, so a reload re-attaches as the same kind
+const JOB = 'cs.importJob' // this screen's running job, its kind and options, so a reload or a return re-attaches as the same kind
 // shortcut: import's own lines, pinned by its goldens, give the progress; pull prints none, so its bar is indeterminate.
 const FILED = /^[+=] .*: (\d+) filed, \d+ already present(?:, (\d+) updated)?$/
 // doctor's streamingAdvice names sync apps; the page says it without them (Ruling P25).
@@ -45,6 +45,10 @@ const what = (n, w) => count(n, 'conversation') + (w ? ' and ' + count(w, 'work 
 const unchanged = (k) => (k ? ` ${number(k)} ${k === 1 ? 'is' : 'are'} already here and unchanged.` : '')
 const key = (r) => [r.kind, r.machine, r.bucket, r.recordedPath].join('|')
 const remember = (v) => { try { sessionStorage.setItem(JOB, v) } catch { /* a reload then waits for it without its progress */ } }
+// A reload drops the job's stream as an error. That is no end: the reloaded page follows the job on.
+// Still here a second later, the page was not unloading after all (a cancelled navigation).
+let unloading = false
+for (const ev of ['beforeunload', 'pagehide']) addEventListener(ev, () => { unloading = true; setTimeout(() => { unloading = false }, 1000) })
 
 // within says whether p is dir or inside it, ignoring case, as the work-folder rules do.
 function within(p, dir) {
@@ -104,6 +108,23 @@ register('import', {
     function sync() {
       root.disabled = rootBtn.disabled = depth.input.disabled = bare.disabled = pull.checked
       repoint.disabled = pull.checked || !work.checked
+    }
+
+    // draw puts a followed preview's options back on the form, so that once it ends
+    // Bring in runs exactly it, as if the screen had never been left.
+    function draw(action, b) {
+      pull.checked = action === 'pull'
+      update.checked = !!b.update
+      work.checked = !b.noWork
+      plugins.checked = !b.noPlugins
+      profile.checked = !!b.updateProfile
+      if (action !== 'pull') {
+        repoint.checked = !!b.repoint
+        bare.checked = !!b.includeBareName
+        root.value = b.searchRoot || ''
+        depth.value = String(b.depth)
+      }
+      sync()
     }
 
     // options gives the action and its body for Bring in or Preview first.
@@ -195,7 +216,7 @@ register('import', {
     // keeps the buttons off until it ends and then previews. body is what was sent, when known.
     async function watch(id, kind, action, body, clicked) {
       setBusy(true)
-      if (kind !== 'other') remember(id + ' ' + kind)
+      if (kind !== 'other') remember(JSON.stringify({ id, kind, action, body }))
       const bringing = kind === 'bring', of = bringing && previewed ? previewed.total : 0
       const counted = bringing && action !== 'pull' && of > 0
       let done = 0, step = -1, slow = 0
@@ -250,7 +271,7 @@ register('import', {
         st = { ok: false, error: plain(e) }
       }
       unslow()
-      if (!st) return // the screen has gone; the job goes on, and the rail shows it
+      if (!st || unloading) return // the screen or the page has gone; the job goes on, and the rail shows it
       remember('')
       if (bringing) bringBtn.textContent = 'Bring in'
       bar.hidden = true
@@ -371,12 +392,14 @@ register('import', {
     }
     const job = state && state.job && state.job.running ? state.job : null
     if (job) {
-      let mine = ''
-      try { mine = sessionStorage.getItem(JOB) || '' } catch { /* unknown: waited for as another action */ }
-      const [id, kind] = mine.split(' ')
-      const known = id === job.id && KINDS.includes(kind)
+      let mine = {}
+      try { mine = JSON.parse(sessionStorage.getItem(JOB) || '{}') || {} } catch { /* unknown: waited for as another action */ }
+      // The action too: job ids start again at 1 when the panel restarts.
+      const known = mine.id === job.id && mine.action === job.action && KINDS.includes(mine.kind)
       if (!known) message(`Another action is running: ${job.label}. It will finish first.`)
-      watch(job.id, known ? kind : 'other', job.action, null, null)
+      const body = known && mine.body ? mine.body : null
+      if (body && mine.kind === 'preview') draw(job.action, body)
+      watch(job.id, known ? mine.kind : 'other', job.action, body, null)
     } else begin()
     return summary
   },
