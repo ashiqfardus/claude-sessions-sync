@@ -3,7 +3,7 @@
 // createTextNode (h() below), never as HTML.
 import { rail } from './rail.js'
 import { chooseFolder } from './folders.js'
-import { screenOf, syncTab } from './queue.js'
+import { screenOf, syncTab, enqueue, track } from './queue.js'
 
 export const GENERIC = "That didn't work. The details are in the log on the Settings page."
 const NO_ARCHIVE = 'No archive folder yet. Choose the folder your sync app keeps in sync.'
@@ -220,15 +220,13 @@ export const api = {
     p.then(() => free(), () => free(false))
     return p
   },
-  // run('push', {dryRun: true}) queues an action and gives {id, state, position}; with {wait: true} it
-  // gives the job's final State. A 409 means the panel is stopping. The
-  // button clicked stays busy until the job ends: follow's done, the wait settling, or
-  // poll finding it no longer running.
-  run: (name, body, { wait } = {}) => {
+  // run('push', {dryRun: true}) queues an action and gives {id, state, position, label}. A 409
+  // means the panel is stopping. The button clicked stays busy until the job ends: follow's
+  // done, or poll finding it no longer running.
+  run: (name, body) => {
     const free = hold()
-    if (wait) setTimeout(poll, 500) // the request is held until the job ends; show it in the rail meanwhile
-    return post('/api/run/' + encodeURIComponent(name) + (wait ? '?wait=1' : ''), body)
-      .then((v) => { if (!wait && v && v.id) jobs.set(v.id, { free, at: Date.now() }); else free(!!(v && v.ok)); return v },
+    return post('/api/run/' + encodeURIComponent(name), body)
+      .then((v) => { if (v && v.id) jobs.set(v.id, { free, at: Date.now() }); else free(!!(v && v.ok)); return v },
         (e) => { free(false); throw e })
       .finally(() => { poll() })
   },
@@ -428,7 +426,8 @@ async function setArchive(unreachable) {
   const path = await chooseArchive(old)
   if (!path) return
   try {
-    const st = await api.run('config', { action: 'set-destination', args: [path] }, { wait: true })
+    const job = await enqueue('config', { action: 'set-destination', args: [path] })
+    const st = await new Promise((done) => track({ owns: (s) => s.id === job.id, onDone: done }))
     if (!st.ok) return toast(st.error || GENERIC)
     const said = ownFolder(st)
     if (said) try { sessionStorage.setItem(AFTER_RELOAD, said) } catch { /* the page shows the folder anyway */ }

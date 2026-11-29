@@ -4,7 +4,7 @@
 // instead (restore). Paths, names and log lines come from the archive: they reach the
 // page only through h().
 import { h, api, toast, register, GENERIC } from './app.js'
-import { enqueue, track, screenOf } from './queue.js'
+import { enqueue, track, screenOf, ordinal } from './queue.js'
 import { combo } from './combo.js'
 import { chooseFolder } from './folders.js'
 
@@ -254,7 +254,7 @@ register('import', {
           return true
         },
         button: holders[i], status: status[i], doing: '',
-        onLine: (line) => cur && cur.onLine(line), onProgress: (t) => cur && cur.onProgress && cur.onProgress(t),
+        onLine: (line) => cur && cur.onLine(line), onProgress: (t) => cur && cur.onProgress && cur.onProgress(t), onState: (e) => cur && cur.onState && cur.onState(e),
         onDone: (st) => finish(seen.get(st.id), st), onRemoved: (s) => removed(s), signal,
       })
     }
@@ -267,7 +267,11 @@ register('import', {
       const counted = bringing && action !== 'pull' && of > 0
       let done = 0, step = -1, slow = 0
       const unslow = () => { clearTimeout(slow); slow = 0 }
-      if (kind === 'preview') {
+      // looking is a preview that is running; one still waiting or blocked says so instead (see onState).
+      let looked = false
+      const looking = () => {
+        if (looked) return
+        looked = true
         if (!shown.length) message(LOOKING)
         show(result, LOOKING)
         // Beside the line, the bar with no end: a preview can't count what it has yet to find.
@@ -278,6 +282,11 @@ register('import', {
           for (const line of shown.length ? [result] : [result, rowsEl.querySelector('td')]) line.append(h('span', { class: 'block small' }, SLOW_WAIT))
         }, SLOW_AFTER)
       }
+      const queued = (e) => {
+        const text = e.state === 'waiting' ? `Waiting — ${ordinal(e.position + 1)} in line` : e.state === 'blocked' ? e.wait : ''
+        if (text) { if (!shown.length) message(text); show(result, text) } else looking()
+      }
+      if (kind === 'preview') queued(s.state ? s : { state: 'running' })
       if (kind.startsWith('restore')) show(restoreResult, kind === 'restore' ? 'Filing them here…' : 'Checking the files…')
       // The bar and its line follow every project; the live region hears quarters only.
       const progress = () => {
@@ -310,7 +319,7 @@ register('import', {
         if (pct == null) bar.removeAttribute('aria-valuenow')
         else { bar.style.setProperty('--p', pct / 100); bar.setAttribute('aria-valuenow', pct) }
       }
-      cur = { onLine, onProgress: kind === 'preview' ? onProgress : null, unslow }
+      cur = { onLine, onProgress: kind === 'preview' ? onProgress : null, onState: kind === 'preview' ? queued : null, unslow }
     }
 
     // ended puts the screen back to rest, whatever way the job went.

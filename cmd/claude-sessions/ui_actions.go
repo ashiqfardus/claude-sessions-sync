@@ -474,7 +474,7 @@ func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sum := j.Summary()
-	sendJSON(w, map[string]any{"id": sum.ID, "state": sum.State, "position": sum.Position})
+	sendJSON(w, map[string]any{"id": sum.ID, "state": sum.State, "position": sum.Position, "label": sum.Label})
 }
 
 // testSleep is the slow action for checking the page by hand, there only while the

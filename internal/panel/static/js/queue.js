@@ -64,11 +64,11 @@ export function syncTab(st) {
 
 const active = new Set() // ids some track() already follows
 
-// track({owns, button, status, doing, onLine, onProgress, onDone, onRemoved, signal}) draws the jobs
+// track({owns, button, status, doing, onLine, onProgress, onState, onDone, onRemoved, signal}) draws the jobs
 // owns(summary) accepts: it follows the one waiting or running (its place in line, or
 // `doing`, in `status`; `button` is busy meanwhile), and the ones that ended since this tab
 // opened and were not shown yet, calling onDone(state) once for each. A job taken out of line never reaches onDone; onRemoved(summary) is called for it instead.
-export async function track({ owns, button, status, doing, onLine, onProgress, onDone, onRemoved, signal }) {
+export async function track({ owns, button, status, doing, onLine, onProgress, onState, onDone, onRemoved, signal }) {
   let st
   try { st = await api.get('/api/state') } catch { return }
   if (signal && signal.aborted) return
@@ -98,7 +98,7 @@ export async function track({ owns, button, status, doing, onLine, onProgress, o
     active.add(s.id)
     const live = ['waiting', 'blocked', 'running'].includes(s.state)
     if (live) { draw(s); busy(true) }
-    follow(s.id, { signal, onLine, onProgress, onState: (e) => draw({ id: s.id, ...e }) }).then((r) => {
+    follow(s.id, { signal, onLine, onProgress, onState: (e) => { draw({ id: s.id, ...e }); if (onState) onState(e) } }).then((r) => {
       active.delete(s.id)
       if (!r) return // the screen went
       busy(false)

@@ -761,6 +761,7 @@ type placed struct {
 	ID       string `json:"id"`
 	State    string `json:"state"`
 	Position int    `json:"position"`
+	Label    string `json:"label"`
 }
 
 func runPlaced(t *testing.T, u *uiServer, cookie, name string) placed {
@@ -784,10 +785,10 @@ func TestRunAnswersPlaceInLine(t *testing.T) {
 	cookie := login(t, u)
 	holdAction(t, "hold-a")
 	holdAction(t, "hold-b")
-	if a := runPlaced(t, u, cookie, "hold-a"); a.ID == "" || a.Position != 0 {
+	if a := runPlaced(t, u, cookie, "hold-a"); a.ID == "" || a.Position != 0 || a.Label != "hold-a" {
 		t.Errorf("first run answered %+v", a)
 	}
-	if b := runPlaced(t, u, cookie, "hold-b"); b.ID == "" || b.State != "waiting" || b.Position != 1 {
+	if b := runPlaced(t, u, cookie, "hold-b"); b.ID == "" || b.State != "waiting" || b.Position != 1 || b.Label != "hold-b" {
 		t.Errorf("second run answered %+v, want waiting at 1", b)
 	}
 }
