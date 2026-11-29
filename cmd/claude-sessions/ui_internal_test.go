@@ -887,7 +887,8 @@ func TestLockWaitBlocksThenRuns(t *testing.T) {
 	if st := runAction(t, u, cookie, "clean", map[string]any{}); !st.OK || st.State != "done" {
 		t.Fatalf("a clean preview with the lock held ended %s: %s", st.State, st.Error)
 	}
-	p := runPlacedBody(t, u, cookie, "clean", `{"yes":true}`)
+	hash, _ := json.Marshal(withFingerprint(t, u.root, "clean", map[string]any{"yes": true}))
+	p := runPlacedBody(t, u, cookie, "clean", string(hash))
 	j := u.jobs.Get(p.ID)
 	waitUntil(t, "clean --yes to wait for the lock", func() bool { return j.Summary().State == "blocked" })
 	if s := j.Summary(); s.Wait != "Waiting for the automatic backup to finish" || !s.Running || s.Position != 0 {
@@ -903,7 +904,7 @@ func TestLockWaitGivesUp(t *testing.T) {
 	u, cookie, _ := lockedPanel(t)
 	hook(t, &lockWaitLimit, 50*time.Millisecond)
 	start := time.Now()
-	if st := runAction(t, u, cookie, "clean", map[string]any{"yes": true}); st.State != "failed" || st.Error != lockHeldText {
+	if st := runAction(t, u, cookie, "clean", withFingerprint(t, u.root, "clean", map[string]any{"yes": true})); st.State != "failed" || st.Error != lockHeldText {
 		t.Errorf("clean --yes behind a held lock ended %s: %q", st.State, st.Error)
 	}
 	if took := time.Since(start); took > 10*time.Second { // clean's own wait for the lock is a minute

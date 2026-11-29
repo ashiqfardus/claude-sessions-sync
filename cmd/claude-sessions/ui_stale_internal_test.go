@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,5 +47,76 @@ func TestPanelPruneStaleExpectDeletesNothing(t *testing.T) {
 		if after[p] != c {
 			t.Errorf("%s changed or is gone", p)
 		}
+	}
+}
+
+// withFingerprint adds what the page's preview would send to a deleting body for clean or
+// prune: planHash, or expect. Any other body is returned as it is.
+func withFingerprint(t *testing.T, root, action string, body map[string]any) map[string]any {
+	t.Helper()
+	if body["yes"] != true {
+		return body
+	}
+	out := map[string]any{}
+	for k, v := range body {
+		out[k] = v
+	}
+	switch action {
+	case "clean":
+		res, err := runClean(quietStreams(), cleanOpts{ClaudeDir: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out["planHash"] = res.PlanHash
+	case "prune":
+		o := pruneOpts{ClaudeDir: root}
+		for _, id := range body["ids"].([]string) {
+			o.IDs = append(o.IDs, id)
+		}
+		res, err := runPrune(quietStreams(), o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expect := []pruneExpect{}
+		for _, it := range res.Plan.Remove {
+			expect = append(expect, pruneExpect{ID: it.ID, LastAt: it.LastAt, Size: it.Size})
+		}
+		out["expect"] = expect
+	}
+	return out
+}
+
+// A panel delete with no preview fingerprint is refused, and deletes nothing.
+func TestPanelDeleteWithoutFingerprintIsRefused(t *testing.T) {
+	claudeDir, dest := pruneFixture(t)
+	before := tree(t, dest)
+	u, cookie := actionPanel(t, claudeDir)
+	for _, c := range []struct {
+		action string
+		body   string
+	}{
+		{"prune", `{"ids":["` + oldWeb + `"],"yes":true}`},
+		{"prune", `{"ids":["` + oldWeb + `"],"yes":true,"expect":[]}`},
+		{"prune", `{"olderThanDays":30,"yes":true}`},
+		{"clean", `{"yes":true}`},
+		{"clean", `{"yes":true,"planHash":""}`},
+	} {
+		resp, text := postRun(t, u, cookie, c.action, c.body)
+		if resp.StatusCode != 400 || !strings.Contains(text, `"Preview again."`) {
+			t.Errorf("%s %s gave %d %s, want a 400 saying Preview again.", c.action, c.body, resp.StatusCode, text)
+		}
+	}
+	after := tree(t, dest)
+	for p, c := range before {
+		if after[p] != c {
+			t.Errorf("%s changed or is gone", p)
+		}
+	}
+	// A preview, and the CLI's own --yes, are not asked for one.
+	if st := runAction(t, u, cookie, "prune", map[string]any{"ids": []string{oldWeb}}); !st.OK {
+		t.Errorf("a preview was refused: %s", st.Error)
+	}
+	if _, err := runPrune(quietStreams(), pruneOpts{ClaudeDir: claudeDir, IDs: []string{oldWeb}, Yes: true}); err != nil {
+		t.Errorf("the CLI's prune --yes was refused: %v", err)
 	}
 }

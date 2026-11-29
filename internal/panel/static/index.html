@@ -268,6 +268,7 @@
           <div class="auto-age" data-slot="auto-age" data-label="Delete conversations not used for"></div>
           <button type="button" class="btn primary" data-slot="save">Save</button>
         </div>
+        <p class="muted small job-status" role="status" data-slot="auto-status" hidden></p>
         <div class="row auto-note" data-slot="auto-note" hidden><p class="status warn small" role="status"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg><span data-slot="auto-note-text"></span></p><button type="button" class="btn sm" data-slot="auto-preview">Show what would be deleted</button></div>
         <p class="muted small">Checked once a day during the automatic backup. Anything you protect below is never deleted.</p>
       </section>
@@ -279,6 +280,7 @@
           <div class="now-field" data-slot="now-project" data-label="Project"></div>
           <button type="button" class="btn dark" data-slot="show">Show what would be deleted</button>
         </div>
+        <p class="muted small job-status" role="status" data-slot="now-status" hidden></p>
         <p class="muted small">Or tick conversations on the <a href="#/conversations">Conversations</a> page and choose Delete from archive.</p>
         <div class="preview slide" data-slot="preview" hidden>
           <p class="note red preview-summary" role="status" data-slot="summary"></p>
@@ -302,10 +304,12 @@
           <div class="keep-add" data-slot="keep-project" data-label="Protect a project"></div>
           <button type="button" class="btn primary" data-slot="protect">Protect</button>
         </div>
+        <p class="muted small job-status" role="status" data-slot="keep-status" hidden></p>
       </section>
 
       <section aria-labelledby="gone-h" class="panel pad stack">
         <h2 id="gone-h">Deleted recently</h2>
+        <p class="muted small job-status" role="status" data-slot="gone-status" hidden></p>
         <ul class="rows ruled" data-slot="deleted"></ul>
         <p class="muted small">Restore puts it back in the archive at the next backup of a computer that still has it.</p>
       </section>

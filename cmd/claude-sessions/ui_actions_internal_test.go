@@ -485,7 +485,7 @@ func TestPanelMatchesCLIJSON(t *testing.T) {
 			}
 
 			u, cookie := actionPanel(t, b.root)
-			st := runAction(t, u, cookie, c.action, c.body(b))
+			st := runAction(t, u, cookie, c.action, withFingerprint(t, b.root, c.action, c.body(b)))
 			if !st.OK {
 				t.Fatalf("the panel's %s failed: %s\n%s", c.action, st.Error, strings.Join(st.Lines, "\n"))
 			}
@@ -637,6 +637,8 @@ func TestDoubleSubmitStartsOneJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pf, _ := json.Marshal(withFingerprint(t, e.root, "prune", map[string]any{"ids": []string{pWeb2}, "yes": true}))
+	pruneYes := string(pf)
 	type answer struct {
 		code int
 		body string
@@ -647,7 +649,7 @@ func TestDoubleSubmitStartsOneJob(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, body, err := tryRun(u, cookie, "prune", `{"ids": ["`+pWeb2+`"], "yes": true}`)
+			resp, body, err := tryRun(u, cookie, "prune", pruneYes)
 			if err != nil {
 				t.Error(err)
 				return
@@ -775,7 +777,7 @@ func TestActionsReportToActivity(t *testing.T) {
 		{"config", map[string]any{"action": "zip-sessions", "args": []string{"on"}}, []string{"Changed Compress old conversations"}},
 	} {
 		before := uiLines()
-		if st := runAction(t, u, cookie, c.action, c.body); !st.OK {
+		if st := runAction(t, u, cookie, c.action, withFingerprint(t, e.root, c.action, c.body)); !st.OK {
 			t.Fatalf("%s %v: %s", c.action, c.body, st.Error)
 		}
 		added := uiLines()[len(before):]
@@ -962,7 +964,7 @@ func TestStorageShowsCleanAtOnce(t *testing.T) {
 	u, cookie := actionPanel(t, e.root)
 	var before, after storageView
 	getJSON(t, u, cookie, "/api/storage", &before) // now kept for minutes
-	if st := runAction(t, u, cookie, "clean", map[string]any{"yes": true}); !st.OK {
+	if st := runAction(t, u, cookie, "clean", withFingerprint(t, e.root, "clean", map[string]any{"yes": true})); !st.OK {
 		t.Fatalf("clean --yes: %s", st.Error)
 	}
 	getJSON(t, u, cookie, "/api/storage", &after)

@@ -249,7 +249,22 @@ func (b *importBody) check() error {
 	return nil
 }
 
+// errPreviewAgain refuses a panel delete that carries no preview fingerprint: the page
+// always sends one, so a bare yes could delete what nobody was shown. The CLI is not
+// asked for one.
+const errPreviewAgain refusal = "Preview again."
+
+func (b *cleanBody) check() error {
+	if b.Yes && b.PlanHash == "" {
+		return errPreviewAgain
+	}
+	return nil
+}
+
 func (b *pruneBody) check() error {
+	if b.Yes && len(b.Expect) == 0 {
+		return errPreviewAgain
+	}
 	for _, p := range b.Projects {
 		if err := projectRef(p); err != nil {
 			return err

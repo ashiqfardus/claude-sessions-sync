@@ -3,6 +3,7 @@
 // paths and computer names come from the archive: they reach the page only through h().
 import { h, api, toast, confirmDialog, register, GENERIC } from './app.js'
 import { combo } from './combo.js'
+import { enqueue, track } from './queue.js'
 
 const number = (n) => n.toLocaleString('en-GB')
 const plural = (n) => number(n) + ' conversation' + (n === 1 ? '' : 's')
@@ -38,16 +39,6 @@ function day(t) {
   return d.getFullYear() === new Date().getFullYear() ? s : s + ' ' + d.getFullYear()
 }
 
-// run starts an action and waits for it, giving its final state; a refused request
-// (409: another action is running) gives its plain message as the error.
-async function run(name, body) {
-  try {
-    return await api.run(name, body, { wait: true })
-  } catch (e) {
-    return { ok: false, error: plain(e) }
-  }
-}
-
 register('delete', {
   async mount(el, params, signal) {
     const slot = (name) => el.querySelector(`[data-slot="${name}"]`)
@@ -72,6 +63,35 @@ register('delete', {
     if (Array.isArray(projects)) for (const p of projects) for (const b of p.buckets || []) names.set(b, p.name)
     const projectOf = (it) => (it.buckets || []).map((b) => names.get(b)).find(Boolean) || (it.project || '').split(/[\\/]/).filter(Boolean).pop() || ''
 
+    const autoStatus = slot('auto-status'), nowStatus = slot('now-status'), keepStatus = slot('keep-status'), goneStatus = slot('gone-status')
+    const CHECKING = 'Checking what would be deleted…', DELETING = 'Deleting…', RESTORING = 'Restoring…'
+
+    // As on Settings, Storage and Conversations: a control running its job is aria-disabled
+    // or aria-busy, and this drops its clicks (Enter and Space too) while the request is
+    // made and while it runs.
+    document.addEventListener('click', (e) => {
+      if (e.target.closest && e.target.closest('[aria-disabled="true"], [aria-busy="true"]')) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+      }
+    }, { capture: true, signal })
+
+    // run queues an action and gives its final state; btn (when there is one) is busy and
+    // status says the place in line meanwhile (see track). If the screen is left it never
+    // settles: mount() picks the job up again on return.
+    async function run(btn, status, name, body, doing) {
+      if (btn) btn.setAttribute('aria-disabled', 'true') // only while the request is made: track() takes over
+      let job
+      try {
+        job = await enqueue(name, body)
+      } catch (e) {
+        return { ok: false, error: plain(e) }
+      } finally {
+        if (btn) btn.removeAttribute('aria-disabled')
+      }
+      return new Promise((done) => track({ owns: (s) => s.id === job.id, button: btn, status, doing, onDone: done, signal }))
+    }
+
     // --- Delete automatically ---------------------------------------------------
 
     let saved = inRange(first.keepDays) ? first.keepDays : 0
@@ -84,21 +104,31 @@ register('delete', {
       note.hidden = false
       slot('auto-note-text').textContent = grace(saved)
     }
+    // saveDone tells the age rule's result; days is what was saved, when this screen asked.
+    async function saveDone(st, days) {
+      if (!st.ok) toast(st.error || GENERIC)
+      else {
+        toast('Saved')
+        if (days != null && days !== saved) {
+          saved = days
+          // A new setting waits a day on every computer: the grace day is shared.
+          note.hidden = !days
+          slot('auto-note-text').textContent = ''
+          if (days) setTimeout(() => { slot('auto-note-text').textContent = grace(days) })
+        }
+      }
+      await reloadRetention()
+      if (st.ok && !signal.aborted) { // the rule as the archive has it, also for a save that ended while away
+        saved = inRange(retention.keepDays) ? retention.keepDays : 0
+        auto.options = [{ value: '0', label: 'Never, keep everything' }, ...ages(saved)]
+        auto.value = String(saved)
+      }
+      refocus(save)
+    }
     save.addEventListener('click', async () => {
       const days = Number(auto.value)
       if (days && !inRange(days)) return // only the choices above can be picked
-      save.disabled = true
-      const st = await run('config', { action: 'keep-days', args: [days ? String(days) : 'off'] })
-      save.disabled = false
-      refocus(save)
-      if (!st.ok) return toast(st.error || GENERIC)
-      toast('Saved')
-      if (days === saved) return
-      saved = days
-      // A new setting waits a day on every computer: the grace day is shared.
-      note.hidden = !days
-      slot('auto-note-text').textContent = ''
-      if (days) setTimeout(() => { slot('auto-note-text').textContent = grace(days) })
+      saveDone(await run(save, autoStatus, 'config', { action: 'keep-days', args: [days ? String(days) : 'off'] }, 'Saving…'), days)
     })
 
     // --- Choose now ------------------------------------------------------------
@@ -118,7 +148,6 @@ register('delete', {
     const show = slot('show'), box = slot('preview'), list = slot('items'), sum = slot('summary'), del = slot('delete')
     let shown = null // the preview: {sel, items, kept, plan}
     const off = new Set() // the ids unticked
-    let deleting = '' // while the delete runs, what the summary says instead
 
     // pause is why deleting can't run, or '': a computer that would upload them again,
     // or holdouts that can't be checked (fail closed, as Conversations does).
@@ -140,10 +169,10 @@ register('delete', {
       const why = pause()
       slot('wait-text').textContent = why
       slot('wait').hidden = !why || !shown.items.length
-      del.disabled = !n || !!why || !!deleting
+      del.disabled = !n || !!why
       if (why) del.setAttribute('aria-describedby', 'delete-wait')
       else del.removeAttribute('aria-describedby')
-      return deleting || text
+      return text
     }
 
     // The preview is prune without yes. Its age and project go with the delete too, so a
@@ -151,9 +180,7 @@ register('delete', {
     async function preview() {
       const key = nowProject.value, p = choices.find((c) => c.key === key)
       const sel = { olderThanDays: Number(nowAge.value), projects: p ? [p.arg] : [] }
-      show.disabled = true
-      const st = await run('prune', sel)
-      show.disabled = false
+      const st = await run(show, nowStatus, 'prune', sel, CHECKING)
       if (signal.aborted) return
       refocus(show)
       if (!st.ok || !st.result) return toast(st.error || GENERIC)
@@ -178,17 +205,11 @@ register('delete', {
     show.addEventListener('click', preview)
     slot('cancel').addEventListener('click', () => { box.hidden = true; shown = null; show.focus() })
 
-    del.addEventListener('click', async () => {
-      const on = shown.items.filter((it) => !off.has(it.id)), ids = on.map((it) => it.id), label = 'Delete ' + plural(on.length)
-      if (!ids.length) return
-      const body = `They are removed from the archive in ${provider || 'your sync folder'}, from every computer's folder. Your computers keep their own copies.`
-      if (!await confirmDialog({ title: label + '?', body, items: on.map(titleOf), confirm: label, danger: true })) return
-      deleting = `Deleting ${plural(ids.length)}…`
-      sum.textContent = count()
-      const st = await run('prune', { ...shown.sel, ids, yes: true })
-      deleting = ''
-      // A run that fails partway still says what it deleted (Ruling P44).
-      const n = (st.result && st.result.deleted) || 0, left = ids.length - n
+    // deleteDone tells a deletion's result; n is what was asked, when this screen has it.
+    // A run that fails partway still says what it deleted (Ruling P44).
+    async function deleteDone(st, asked) {
+      const res = st.result || {}, n = res.deleted || 0, left = asked ? asked - n : 0
+      const ids = ((res.plan && res.plan.remove) || []).map((it) => it.id)
       let text = n ? `Deleted ${plural(n)} from the archive` : 'Nothing was deleted'
       if (!st.ok) text = (n ? text + '. ' : '') + (st.error || GENERIC)
       // The run dates each again: one used since the preview is no longer old enough.
@@ -203,17 +224,32 @@ register('delete', {
       const undo = n && document.querySelector('#toasts .toast button')
       if (undo) undo.focus()
       else refocus(show)
+    }
+
+    // Delete sends what the preview showed, each with its date and size: the server
+    // deletes nothing if any of it changed while the job waited.
+    del.addEventListener('click', async () => {
+      const cur = shown, on = cur.items.filter((it) => !off.has(it.id)), ids = on.map((it) => it.id), label = 'Delete ' + plural(on.length)
+      if (!ids.length) return
+      const body = `They are removed from the archive in ${provider || 'your sync folder'}, from every computer's folder. Your computers keep their own copies.`
+      if (!await confirmDialog({ title: label + '?', body, items: on.map(titleOf), confirm: label, danger: true })) return
+      const expect = on.map(({ id, lastAt, size }) => ({ id, lastAt, size }))
+      deleteDone(await run(del, nowStatus, 'prune', { ...cur.sel, ids, yes: true, expect }, DELETING), ids.length)
     })
 
-    async function restoreAll(ids) {
-      const st = await run('prune-undo', { ids })
+    // restoreDone tells a Restore's result; it is the one row restored, or null for several.
+    async function restoreDone(st, it, count, i) {
       if (!st.ok) toast(st.error || GENERIC)
-      else toast(`Restored ${plural(st.result && Array.isArray(st.result.undone) ? st.result.undone.length : ids.length)}. Each comes back at the next backup of a computer that still has it.`)
+      else if (it) toast(`${nameOf(it)} comes back at ${it.here ? "this computer's next backup" : 'the next backup of a computer that still has it'}`)
+      else toast(`Restored ${plural(st.result && Array.isArray(st.result.undone) ? st.result.undone.length : count)}. Each comes back at the next backup of a computer that still has it.`)
       if (signal.aborted) return
       if (st.ok) await reloadDeleted()
+      const left = goneList.querySelectorAll('button')
+      if (it) (left[i] || left[i - 1] || el.querySelector('h1')).focus()
       // Focus left with the toast's Restore button: it goes to the list Restore changed, not the page.
-      if (document.activeElement === el || document.activeElement === document.body) goneHeading.focus()
+      else if (document.activeElement === el || document.activeElement === document.body) goneHeading.focus()
     }
+    async function restoreAll(ids) { restoreDone(await run(null, goneStatus, 'prune-undo', { ids }, RESTORING), null, ids.length) }
 
     // --- Never delete ----------------------------------------------------------
 
@@ -263,27 +299,28 @@ register('delete', {
       if (shown) sum.textContent = count() // the holdouts may have changed
     }
 
-    async function unkeep(r, btn) {
-      const i = [...keptList.querySelectorAll('button')].indexOf(btn)
-      btn.disabled = true
-      const st = await run('config', { action: 'unkeep', args: [r.arg] })
-      if (!st.ok) { btn.disabled = false; refocus(btn); return toast(st.error || GENERIC) }
-      toast('Stopped protecting ' + r.name)
+    async function unkeepDone(st, name, i) {
+      if (!st.ok) { toast(st.error || GENERIC); return reloadRetention() }
+      toast(name ? 'Stopped protecting ' + name : 'Stopped protecting')
       await reloadRetention()
       const left = keptList.querySelectorAll('button')
-      if (!signal.aborted) (left[i] || left[i - 1] || protectBtn).focus()
+      if (!signal.aborted && i >= 0) (left[i] || left[i - 1] || protectBtn).focus()
+    }
+    async function unkeep(r, btn) {
+      const i = [...keptList.querySelectorAll('button')].indexOf(btn)
+      unkeepDone(await run(btn, keepStatus, 'config', { action: 'unkeep', args: [r.arg] }, 'Stopping protection…'), r.name, i)
     }
 
+    async function protectDone(st, name) {
+      if (!st.ok) toast(st.error || GENERIC)
+      else toast(name ? 'Protected ' + name : 'Protected a project')
+      await reloadRetention()
+      refocus(protectBtn)
+    }
     protectBtn.addEventListener('click', async () => {
       const p = choices.find((c) => c.key === protect.value)
       if (!p) return protect.input.focus() // opens the list to choose from
-      protectBtn.disabled = true
-      const st = await run('config', { action: 'keep', args: [p.arg] })
-      protectBtn.disabled = retention.unreadable > 0
-      refocus(protectBtn)
-      if (!st.ok) return toast(st.error || GENERIC)
-      toast('Protected ' + p.name)
-      await reloadRetention()
+      protectDone(await run(protectBtn, keepStatus, 'config', { action: 'keep', args: [p.arg] }, 'Protecting…'), p.name)
     })
 
     // --- Deleted recently ------------------------------------------------------
@@ -310,23 +347,25 @@ register('delete', {
 
     async function restore(it, btn) {
       const i = [...goneList.querySelectorAll('button')].indexOf(btn)
-      btn.disabled = true
-      btn.textContent = 'Restoring'
-      const st = await run('prune-undo', { ids: [it.id] })
-      if (!st.ok) {
-        btn.disabled = false
-        btn.textContent = 'Restore'
-        refocus(btn)
-        return toast(st.error || GENERIC)
-      }
-      toast(`${nameOf(it)} comes back at ${it.here ? "this computer's next backup" : 'the next backup of a computer that still has it'}`)
-      await reloadDeleted()
-      const left = goneList.querySelectorAll('button')
-      if (!signal.aborted) (left[i] || left[i - 1] || el.querySelector('h1')).focus()
+      restoreDone(await run(btn, goneStatus, 'prune-undo', { ids: [it.id] }, RESTORING), it, 1, i)
     }
 
     paintKept()
     paintDeleted(deleted)
+
+    // Jobs started before this screen was opened: draw the live one, tell the ones that ended away.
+    // A preview that ended away has no rows to confirm against: say so, and nothing is deleted.
+    const isPrune = (yes) => (s) => s.action === 'prune' && !!s.body && !!s.body.olderThanDays && !!s.body.yes === yes
+    const isConfig = (action) => (s) => s.action === 'config' && !!s.body && s.body.action === action
+    const away = () => toast('A preview finished while you were away. Choose Show what would be deleted again.')
+    for (const [owns, button, status, doing, onDone] of [
+      [isPrune(false), show, nowStatus, CHECKING, away],
+      [isPrune(true), del, nowStatus, DELETING, (st) => deleteDone(st, 0)],
+      [(s) => s.action === 'prune-undo', null, goneStatus, RESTORING, (st) => restoreDone(st, null, 0)],
+      [isConfig('keep-days'), save, autoStatus, 'Saving…', (st) => saveDone(st, null)],
+      [isConfig('unkeep'), null, keepStatus, 'Stopping protection…', (st) => unkeepDone(st, '', -1)],
+      [isConfig('keep'), protectBtn, keepStatus, 'Protecting…', (st) => protectDone(st, '')],
+    ]) track({ owns, button, status, doing, onDone, signal })
     return first
   },
 })
