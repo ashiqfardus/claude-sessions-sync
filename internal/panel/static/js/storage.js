@@ -2,7 +2,8 @@
 // (compress, duplicate copies, delete old conversations), Never delete and the deleted
 // list in summary, and the biggest projects. Project names and computer names come from
 // the archive: they reach the page only through h() and textContent.
-import { h, api, follow, toast, confirmDialog, register, when, GENERIC } from './app.js'
+import { h, api, toast, confirmDialog, register, when, GENERIC } from './app.js'
+import { enqueue, track } from './queue.js'
 
 const number = (n) => n.toLocaleString('en-GB')
 const plural = (n, word) => number(n) + ' ' + word + (n === 1 ? '' : 's')
@@ -11,6 +12,8 @@ const dups = (n) => number(n) + ' duplicate ' + (n === 1 ? 'copy' : 'copies')
 // What a line that reads as "nothing" adds when some of the archive couldn't be read.
 const PARTIAL = "Some of the archive couldn't be read right now, so this may be incomplete."
 const and = (names) => new Intl.ListFormat('en-GB', { type: 'conjunction' }).format(names)
+// The server's refusal of a removal whose preview no longer holds (see queue.js's helper docs).
+const CHANGED = 'Things changed while this waited. Preview again.'
 const plain = (e) => (e && e.plain ? e.message : GENERIC)
 // refocus puts focus back on btn when disabling a button dropped it to the page.
 const refocus = (btn) => { if (document.activeElement === document.body && btn.isConnected && !btn.hidden) btn.focus() }
@@ -52,7 +55,7 @@ register('storage', {
 
     const zip = slot('zip'), check = slot('check'), remove = slot('remove')
     const dupLine = slot('dup-line'), dupWait = slot('dup-wait')
-    let v = first, plan = null, busy = false // plan: this screen's last duplicates check
+    let v = first, plan = null // plan: this screen's last duplicates check, with its planHash
 
     function paint() {
       const { conversations, work, other } = v.sizes
@@ -113,9 +116,7 @@ register('storage', {
 
     // paintDup shows this screen's last check, or else the panel's (v.duplicates).
     function paintDup() {
-      check.textContent = busy === 'check' ? 'Checking' : 'Check now'
-      check.disabled = remove.disabled = !!busy
-      if (busy) return frees(slot('dup-frees'), 0)
+      remove.disabled = false
       const last = v.duplicates
       const n = plan ? plan.remove.length : last ? last.copies : 0
       const bytes = plan ? plan.remove.reduce((s, c) => s + c.size, 0) : last ? last.bytes : 0
@@ -123,9 +124,9 @@ register('storage', {
       const waiting = plan ? Object.keys(plan.waiting || {}).sort() : []
       if (!plan && !last) dupLine.textContent = 'Not checked yet.'
       else if (!n) dupLine.textContent = `None ${waiting.length ? 'can be removed yet' : 'found'}. Checked ${checked(plan ? plan.at : last.at)}.`
-      else dupLine.textContent = `Found ${dups(n)}.`
+      else dupLine.textContent = `Found ${dups(n)}.` + (plan && plan.hash ? '' : ' Check now to remove them.')
       frees(slot('dup-frees'), plan && plan.unread ? 0 : n ? bytes : 0) // nothing frees while a list can't be read
-      remove.hidden = !n
+      remove.hidden = !(n && plan && plan.hash) // Remove always sends the preview it shows
       remove.textContent = 'Remove ' + copies(n)
       let note = ''
       if (plan && plan.unread) {
@@ -144,52 +145,67 @@ register('storage', {
       if (!signal.aborted && !v.problem) paint()
     }
 
-    // runClean runs clean and gives the job's final state. A check streams its counter
-    // into the line and gives null once the screen has gone. A removal is held to its end
-    // instead, so its result is told even after the screen has gone.
-    async function runClean(yes) {
-      busy = yes ? 'remove' : 'check'
-      paintDup()
-      dupLine.setAttribute('aria-busy', 'true') // the counter is read out once, when it is done
-      dupLine.textContent = yes ? 'Removing duplicate copies.' : comparing()
-      let st
+    const working = () => check.hasAttribute('aria-busy') || remove.hasAttribute('aria-busy')
+
+    // run queues an action and gives its final state; btn is busy and the section's status
+    // line says the place in line meanwhile (see track). If the screen is left it never
+    // settles: mount() picks the job up again on return.
+    async function run(btn, name, body, doing, onProgress) {
+      btn.setAttribute('aria-disabled', 'true') // only while the request is made: track() takes over
+      let job
       try {
-        if (yes) st = await api.run('clean', { yes }, { wait: true })
-        else {
-          const { id } = await api.run('clean', { yes })
-          st = await follow(id, { signal, onProgress: (text) => { dupLine.textContent = comparing(text) } })
-        }
+        job = await enqueue(name, body)
       } catch (e) {
-        st = { ok: false, error: plain(e) }
+        return { ok: false, error: plain(e) }
+      } finally {
+        btn.removeAttribute('aria-disabled')
       }
-      busy = false
-      dupLine.removeAttribute('aria-busy')
-      return st
+      return new Promise((done) => track({ owns: (s) => s.id === job.id, button: btn, status: btn.closest('.way').querySelector('.job-status'), doing, onProgress, onDone: done, signal }))
     }
 
-    // compare is Check now: clean without yes. It gives the job's state, null once gone.
-    async function compare() {
-      const st = await runClean(false)
-      if (!st) return null
-      plan = st.ok && st.result ? { ...st.result.plan, at: new Date().toISOString() } : null
+    // The counter is read out once, when it is done.
+    const counter = (text) => { dupLine.setAttribute('aria-busy', 'true'); dupLine.textContent = comparing(text) }
+
+    function checkDone(st) {
+      dupLine.removeAttribute('aria-busy')
+      plan = st.ok && st.result ? { ...st.result.plan, hash: st.result.planHash, at: new Date().toISOString() } : null
       paintDup()
       if (!st.ok) dupLine.textContent = st.error || GENERIC
-      return st
+      refocus(check)
+    }
+
+    // removeDone tells a removal's result; n is what the preview listed, when this screen has it.
+    async function removeDone(st, n) {
+      plan = null
+      if (st.error === CHANGED) { // the archive changed while it waited: nothing was deleted
+        paintDup()
+        dupLine.textContent = CHANGED
+        return refocus(check)
+      }
+      // A run that fails partway still says what it removed (Ruling P44).
+      const res = st.result || {}, done = res.deleted || 0
+      let text = `Removed ${dups(done)} and freed ${sized(res.freed || 0)}`
+      if (st.ok && n && done !== n) text += `. The check found ${number(n)}: the archive changed since`
+      if (!st.ok) text = (done ? text + '. ' : '') + (st.error || GENERIC)
+      toast(text)
+      await reload()
+      refocus(check)
+    }
+
+    async function zipDone(st) {
+      if (!st.ok) toast(st.error || GENERIC)
+      await reload() // paints the switch from the archive's setting
+      refocus(zip)
     }
 
     check.addEventListener('click', async () => {
-      if (await compare()) refocus(check)
+      if (working()) return
+      checkDone(await run(check, 'clean', { yes: false }, 'Comparing copies.', counter))
     })
 
     remove.addEventListener('click', async () => {
-      if (busy) return
-      if (!plan) { // the count came from an earlier check: compare again before asking
-        const st = await compare()
-        if (!st) return
-        if (!st.ok || !plan || !plan.remove.length || plan.unread) return refocus(remove.hidden ? check : remove)
-        refocus(remove)
-      }
-      const list = plan.remove, n = list.length
+      if (working() || !plan || !plan.hash) return
+      const list = plan.remove, n = list.length, hash = plan.hash
       // The dialog lists the projects the copies are in, by name where the archive has one.
       const projects = await api.get('/api/projects').catch(() => null)
       const names = new Map()
@@ -205,40 +221,25 @@ register('storage', {
       const body = 'Each conversation stays in the archive, in its other copy.' +
         (provider === 'Google Drive' ? ' Google Drive keeps deleted files in its trash for 30 days.' : '')
       const label = 'Remove ' + copies(n)
-      if (busy || signal.aborted) return // a check started meanwhile
+      if (working() || signal.aborted) return // a check started meanwhile
       if (!await confirmDialog({ title: label + '?', body, items: [...groups].map(([name, g]) => `${name}: ${copies(g.n)}, ${sized(g.bytes)}`), confirm: label, danger: true })) return
-      const st = await runClean(true)
-      // A run that fails partway still says what it removed (Ruling P44). clean compares
-      // again before removing, so it may find other copies than the dialog listed.
-      const res = st.result || {}, done = res.deleted || 0
-      let text = `Removed ${dups(done)} and freed ${sized(res.freed || 0)}`
-      if (st.ok && done !== n) text += `. The check found ${number(n)}: the archive changed since`
-      if (!st.ok) text = (done ? text + '. ' : '') + (st.error || GENERIC)
-      toast(text)
-      plan = null
-      if (signal.aborted) return
-      await reload()
-      refocus(check)
+      removeDone(await run(remove, 'clean', { yes: true, planHash: hash }, 'Removing duplicate copies.'), n)
     })
 
     zip.addEventListener('change', async () => {
       const on = zip.checked
-      zip.disabled = true
-      let err = ''
-      try {
-        const st = await api.run('config', { action: 'zip-sessions', args: [on ? 'on' : 'off'] }, { wait: true })
-        if (!st.ok) err = st.error || GENERIC
-      } catch (e) {
-        err = plain(e)
-      }
-      zip.disabled = false
-      if (err) toast(err)
-      else v.zipOn = on
-      paintZip()
-      refocus(zip)
+      if (zip.hasAttribute('aria-busy')) { zip.checked = !on; return } // one change at a time
+      zipDone(await run(zip, 'config', { action: 'zip-sessions', args: [on ? 'on' : 'off'] }, on ? 'Turning compression on…' : 'Turning compression off…'))
     })
 
     paint()
+    // Jobs started before this screen was opened: draw the live one, tell the ones that ended away.
+    const isClean = (yes) => (s) => s.action === 'clean' && !!(s.body && s.body.yes) === yes
+    for (const [owns, button, doing, onProgress, onDone] of [
+      [isClean(false), check, 'Comparing copies.', counter, checkDone],
+      [isClean(true), remove, 'Removing duplicate copies.', null, (st) => removeDone(st)],
+      [(s) => s.action === 'config' && !!s.body && s.body.action === 'zip-sessions', zip, 'Changing compression…', null, zipDone],
+    ]) track({ owns, button, status: button.closest('.way').querySelector('.job-status'), doing, onProgress, onDone, signal })
     return first
   },
 })
