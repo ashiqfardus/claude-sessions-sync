@@ -20,6 +20,9 @@ import (
 
 type jobEvent struct{ Event, ID, Data string }
 
+// runningEvent opens a stream on a running job.
+var runningEvent = jobEvent{"state", "", `{"state":"running","position":0}`}
+
 // readJobEvent reads one event from an SSE stream, skipping comments.
 func readJobEvent(t *testing.T, br *bufio.Reader) jobEvent {
 	t.Helper()
@@ -311,7 +314,7 @@ func TestQueueRemoveBlocked(t *testing.T) {
 		t.Fatalf("blocked job is %+v", s)
 	}
 	br := subscribeJob(t, srv, j, "")
-	if e := readJobEvent(t, br); e != (jobEvent{"waiting", "", `{"position":0,"wait":"w"}`}) {
+	if e := readJobEvent(t, br); e != (jobEvent{"state", "", `{"state":"blocked","position":0,"wait":"w"}`}) {
 		t.Fatalf("blocked job's first event %v", e)
 	}
 	if err := r.Remove(j.Summary().ID); err != nil {
@@ -489,7 +492,9 @@ func TestServeEventsWaiting(t *testing.T) {
 	defer srv.Close()
 	_, freeA := blocker(t, r, "push", "")
 	_, freeB := blocker(t, r, "render", "")
+	release := make(chan struct{})
 	c, err := r.Start("doctor", "C", nil, func(_ context.Context, log io.Writer) (any, error) {
+		<-release // quiet until the test has seen it start
 		io.WriteString(log, "x\n")
 		return nil, nil
 	})
@@ -497,18 +502,50 @@ func TestServeEventsWaiting(t *testing.T) {
 		t.Fatal(err)
 	}
 	br := subscribeJob(t, srv, c, "")
-	if e := readJobEvent(t, br); e != (jobEvent{"waiting", "", `{"position":2}`}) {
+	if e := readJobEvent(t, br); e != (jobEvent{"state", "", `{"state":"waiting","position":2}`}) {
 		t.Fatalf("first event %v, want waiting at 2", e)
 	}
 	freeA()
-	if e := readJobEvent(t, br); e != (jobEvent{"waiting", "", `{"position":1}`}) {
+	if e := readJobEvent(t, br); e != (jobEvent{"state", "", `{"state":"waiting","position":1}`}) {
 		t.Fatalf("after A %v, want waiting at 1", e)
 	}
 	freeB()
+	if e := readJobEvent(t, br); e != runningEvent {
+		t.Fatalf("after B %v, want running", e)
+	}
+	close(release)
 	got := readJobEvents(t, br)
 	want := []jobEvent{{"line", "1", `"x"`}, {"done", "", `{"ok":true,"result":null,"error":""}`}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("then:\n got %v\nwant %v", got, want)
+	}
+}
+
+func TestServeEventsBlocked(t *testing.T) {
+	r, _ := newJobRunner()
+	srv := httptest.NewServer(http.HandlerFunc(r.ServeEvents))
+	defer srv.Close()
+	blocked, unblock, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	j := startSelf(t, r, "push", func(j *Job, _ context.Context) (any, error) {
+		j.Block("Waiting for the automatic backup to finish")
+		close(blocked)
+		<-unblock
+		j.Unblock()
+		<-release
+		return nil, nil
+	})
+	<-blocked
+	br := subscribeJob(t, srv, j, "")
+	if e := readJobEvent(t, br); e != (jobEvent{"state", "", `{"state":"blocked","position":0,"wait":"Waiting for the automatic backup to finish"}`}) {
+		t.Fatalf("first event %v, want blocked with its text", e)
+	}
+	close(unblock)
+	if e := readJobEvent(t, br); e != runningEvent {
+		t.Fatalf("after Unblock %v, want running", e)
+	}
+	close(release)
+	if got := readJobEvents(t, br); len(got) != 1 || got[0].Event != "done" {
+		t.Fatalf("then %v, want only done", got)
 	}
 }
 
@@ -529,7 +566,7 @@ func TestRunnerStreamsLinesInOrder(t *testing.T) {
 	br := subscribeJob(t, srv, j, "")
 	close(release)
 	got := readJobEvents(t, br)
-	want := []jobEvent{{"line", "1", `"a"`}, {"line", "2", `"b"`}, {"done", "", `{"ok":true,"result":null,"error":""}`}}
+	want := []jobEvent{runningEvent, {"line", "1", `"a"`}, {"line", "2", `"b"`}, {"done", "", `{"ok":true,"result":null,"error":""}`}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("events:\n got %v\nwant %v", got, want)
 	}
@@ -552,12 +589,18 @@ func TestRunnerReplaysForLateSubscriber(t *testing.T) {
 	<-wrote
 
 	all := subscribeJob(t, srv, j, "")
+	if e := readJobEvent(t, all); e != runningEvent {
+		t.Fatalf("first event %v, want running", e)
+	}
 	for i, want := range []string{`"one"`, `"two"`, `"three"`} {
 		if e := readJobEvent(t, all); e.Event != "line" || e.Data != want || e.ID != fmt.Sprint(i+1) {
 			t.Fatalf("event %d: %+v, want line %s", i, e, want)
 		}
 	}
 	resumed := subscribeJob(t, srv, j, "2")
+	if e := readJobEvent(t, resumed); e != runningEvent {
+		t.Fatalf("resumed first event %v, want running", e)
+	}
 	if e := readJobEvent(t, resumed); e.Event != "line" || e.Data != `"three"` || e.ID != "3" {
 		t.Fatalf("after Last-Event-ID 2: %+v, want line \"three\"", e)
 	}
@@ -586,7 +629,7 @@ func TestRunnerProgressEvents(t *testing.T) {
 	br := subscribeJob(t, srv, j, "")
 	close(release)
 	got := readJobEvents(t, br)
-	want := []jobEvent{{"progress", "", `"x 1/3"`}, {"progress", "", `"x 2/3"`}, {"done", "", `{"ok":true,"result":null,"error":""}`}}
+	want := []jobEvent{runningEvent, {"progress", "", `"x 1/3"`}, {"progress", "", `"x 2/3"`}, {"done", "", `{"ok":true,"result":null,"error":""}`}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("events:\n got %v\nwant %v", got, want)
 	}
@@ -614,7 +657,7 @@ func TestRunnerKeepsProgressInOrderWithLines(t *testing.T) {
 	for _, e := range readJobEvents(t, br) {
 		got = append(got, e.Event+" "+e.Data)
 	}
-	want := `progress "p1"|line "first"|progress "p2"|line "second"|done {"ok":true,"result":null,"error":""}`
+	want := `state {"state":"running","position":0}|progress "p1"|line "first"|progress "p2"|line "second"|done {"ok":true,"result":null,"error":""}`
 	if strings.Join(got, "|") != want {
 		t.Fatalf("events:\n got %s\nwant %s", strings.Join(got, "|"), want)
 	}
@@ -861,7 +904,7 @@ func TestRunnerSkipsEmptyProgress(t *testing.T) {
 	for _, e := range readJobEvents(t, br) {
 		got = append(got, e.Event+" "+e.Data)
 	}
-	want := `progress "comparing copies: 1/2"|line "comparing copies: 2/2"|done {"ok":true,"result":null,"error":""}`
+	want := `state {"state":"running","position":0}|progress "comparing copies: 1/2"|line "comparing copies: 2/2"|done {"ok":true,"result":null,"error":""}`
 	if strings.Join(got, "|") != want {
 		t.Fatalf("events:\n got %s\nwant %s", strings.Join(got, "|"), want)
 	}
@@ -1002,6 +1045,9 @@ func TestRunnerSendsTheLatestProgressToALateViewer(t *testing.T) {
 	}
 	<-written
 	br := subscribeJob(t, srv, j, "")
+	if e := readJobEvent(t, br); e != runningEvent {
+		t.Fatalf("first event %v, want running", e)
+	}
 	if e := readJobEvent(t, br); e.Event != "progress" || e.Data != `"copying conversations: 2/3"` {
 		t.Fatalf("first event %v, want the latest progress", e)
 	}

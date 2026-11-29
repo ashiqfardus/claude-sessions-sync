@@ -524,9 +524,9 @@ func (j *Job) notify() {
 	j.changed = make(chan struct{})
 }
 
-// ServeEvents streams job ?id= as server-sent events: its place in line while it waits
-// or is blocked, the stored lines after Last-Event-ID, then live lines and progress,
-// then done.
+// ServeEvents streams job ?id= as server-sent events: until the job ends, a state event
+// first and on every change of state, place or wait text; the stored lines after
+// Last-Event-ID, then live lines and progress; then done.
 func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 	j := r.Get(req.URL.Query().Get("id"))
 	if j == nil {
@@ -541,6 +541,7 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 	if j.live() && progN > 0 && len(j.progress) > 0 {
 		progN--
 	}
+	opening, show := j.stateNow()
 	j.mu.Unlock()
 
 	rc := http.NewResponseController(w)
@@ -548,6 +549,11 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
+	var sent stateEvent
+	if show { // in the headers' flush: a viewer, or a reconnect, learns the state first
+		writeState(w, opening)
+		sent = opening
+	}
 	if err := rc.Flush(); err != nil {
 		r.flushFailed.Do(func() { r.logf("PANEL: job events: cannot stream: %v", err) })
 		return
@@ -555,11 +561,6 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 	ping := time.NewTicker(jobPingEvery)
 	defer ping.Stop()
 
-	type place struct {
-		Position int    `json:"position"`
-		Wait     string `json:"wait,omitempty"`
-	}
-	sent := place{Position: -1}
 	var buf bytes.Buffer
 	for {
 		buf.Reset()
@@ -572,7 +573,7 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 		}
 		progN = j.progN
 		ended, changed := j.endedAt != nil, j.changed
-		inLine, at := j.state == stateWaiting || j.state == stateBlocked, place{j.position, j.wait}
+		now, show := j.stateNow()
 		done := struct {
 			OK     bool   `json:"ok"`
 			Result any    `json:"result"`
@@ -580,10 +581,9 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 		}{j.ok, j.result, j.errText}
 		j.mu.Unlock()
 
-		if inLine && at != sent {
-			data, _ := json.Marshal(at) // an int and a string always marshal
-			fmt.Fprintf(&buf, "event: waiting\ndata: %s\n\n", data)
-			sent = at
+		if show && now != sent {
+			writeState(&buf, now)
+			sent = now
 		}
 		for i, line := range lines {
 			for len(progress) > 0 && progress[0].after < first+i {
@@ -623,6 +623,24 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+}
+
+// stateEvent is what a job is doing, its place in line, and what it waits for.
+type stateEvent struct {
+	State    string `json:"state"`
+	Position int    `json:"position"`
+	Wait     string `json:"wait,omitempty"`
+}
+
+// stateNow gives the job's state event, and false once it has ended or was removed:
+// done tells those. j.mu is held.
+func (j *Job) stateNow() (stateEvent, bool) {
+	return stateEvent{j.state, j.position, j.wait}, j.endedAt == nil && j.state != stateRemoved
+}
+
+func writeState(w io.Writer, e stateEvent) {
+	data, _ := json.Marshal(e) // strings and an int always marshal
+	fmt.Fprintf(w, "event: state\ndata: %s\n\n", data)
 }
 
 func writeEvent(buf *bytes.Buffer, event, id, text string) {
