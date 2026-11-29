@@ -674,7 +674,10 @@ func openPage(root, bucket, id string) *os.File {
 // only to the log: it can hold paths and other detail.
 func plainError(err error) string {
 	msg := err.Error()
+	var r refusal
 	switch {
+	case errors.As(err, &r):
+		return string(r)
 	case errors.Is(err, archive.ErrLockHeld):
 		return "Another backup or import is running on this computer. Try again in a minute."
 	case strings.Contains(msg, "no archive destination"):

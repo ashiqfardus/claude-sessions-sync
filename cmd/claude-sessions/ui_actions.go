@@ -167,13 +167,18 @@ type (
 		Include []string `json:"include"`
 	}
 	cleanBody struct {
-		Yes bool `json:"yes"`
+		Yes      bool   `json:"yes"`
+		PlanHash string `json:"planHash"` // the preview's; "" for none
 	}
 	pruneBody struct {
-		OlderThanDays int      `json:"olderThanDays"` // 0 for none
-		Projects      []string `json:"projects"`
-		IDs           []string `json:"ids"`
-		Yes           bool     `json:"yes"`
+		OlderThanDays int           `json:"olderThanDays"` // 0 for none
+		Projects      []string      `json:"projects"`
+		IDs           []string      `json:"ids"`
+		Yes           bool          `json:"yes"`
+		Expect        []pruneExpect `json:"expect"` // the preview's list, to delete only what it showed
+	}
+	keepBody struct {
+		IDs []string `json:"ids"`
 	}
 	undoBody struct {
 		IDs []string `json:"ids"`
@@ -204,6 +209,10 @@ var panelConfigActions = []string{"show", "set-destination", "map", "unmap", "se
 type refusal string
 
 func (r refusal) Error() string { return string(r) }
+
+// errChanged refuses a deleting run whose preview no longer holds: it waited in the
+// queue while the archive changed.
+var errChanged = refusal("Things changed while this waited. Preview again.")
 
 // notFull refuses a relative path: the panel's working folder is no one's choice, so
 // a path resolved against it lands where nobody picked.
@@ -305,7 +314,7 @@ var uiActions = map[string]uiAction{
 			Exclude: splitList(strings.Join(b.Exclude, ",")), Include: splitList(strings.Join(b.Include, ","))})
 	}),
 	"clean": action("Remove duplicate copies", true, func(u *uiServer, b cleanBody, s streams) (any, error) {
-		res, err := runClean(s, cleanOpts{ClaudeDir: u.root, Yes: b.Yes})
+		res, err := runClean(s, cleanOpts{ClaudeDir: u.root, Yes: b.Yes, ExpectPlan: b.PlanHash})
 		if res.Plan.Remove != nil { // the copies were compared, even when removing some failed
 			var found int64
 			for _, c := range res.Plan.Remove {
@@ -318,7 +327,7 @@ var uiActions = map[string]uiAction{
 		return res, err
 	}).lockedWhen(lockWithYes),
 	"prune": action("Delete old conversations", true, func(u *uiServer, b pruneBody, s streams) (any, error) {
-		o := pruneOpts{ClaudeDir: u.root, Projects: b.Projects, IDs: b.IDs, Yes: b.Yes}
+		o := pruneOpts{ClaudeDir: u.root, Projects: b.Projects, IDs: b.IDs, Yes: b.Yes, Expect: b.Expect}
 		if b.OlderThanDays != 0 {
 			o.OlderThan = fmt.Sprintf("%dd", b.OlderThanDays) // runPrune refuses one below 1
 		}
@@ -329,6 +338,18 @@ var uiActions = map[string]uiAction{
 		// Never nil, even with no ids: a nil Undo is a prune, not an undo (Ruling P44).
 		return runPrune(s, pruneOpts{ClaudeDir: u.root, Undo: nonNil(b.IDs)})
 	}).lockedWhen(lockAlways),
+	// Config keep takes no archive lock, so this one has no Locks.
+	"keep": action("Never delete", true, func(u *uiServer, b keepBody, s streams) (any, error) {
+		var res any
+		for _, id := range b.IDs { // stops at the first it refuses; the ones before stay kept
+			r, err := runConfig(s, configOpts{ClaudeDir: u.root, Action: "keep", Args: []string{id}})
+			if err != nil {
+				return nil, err
+			}
+			res = r
+		}
+		return res, nil
+	}),
 	"backup": action("Full backup file", true, func(u *uiServer, b backupBody, s streams) (any, error) {
 		return runBackup(s, backupOpts{ClaudeDir: u.root, Out: expandHome(b.Out), DryRun: b.DryRun})
 	}),

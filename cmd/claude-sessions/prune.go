@@ -124,6 +124,16 @@ type pruneOpts struct {
 	OlderThan             string // as <N>d; "" for none
 	Projects, IDs, Undo   []string
 	Yes                   bool
+	// Expect, when not nil, is what a preview listed: with Yes, a plan that no longer
+	// lists each one as it was deletes nothing. Only the panel sets it.
+	Expect []pruneExpect
+}
+
+// pruneExpect is one conversation as a preview showed it.
+type pruneExpect struct {
+	ID     string    `json:"id"`
+	LastAt time.Time `json:"lastAt"`
+	Size   int64     `json:"size"`
 }
 
 type pruneResult struct {
@@ -218,6 +228,14 @@ func runPrune(s streams, o pruneOpts) (pruneResult, error) {
 	plan.Remove, plan.Holdouts = nonNil(plan.Remove), nonNil(plan.Holdouts)
 	res.Plan = plan
 	printPrunePlan(s.Out, plan, o.Yes)
+	if o.Yes {
+		for _, e := range o.Expect { // all or nothing, before any delete
+			i := slices.IndexFunc(plan.Remove, func(it pruneItem) bool { return it.ID == e.ID })
+			if i < 0 || !plan.Remove[i].LastAt.Equal(e.LastAt) || plan.Remove[i].Size != e.Size {
+				return res, errChanged
+			}
+		}
+	}
 	if !o.Yes || len(plan.Remove) == 0 {
 		return res, nil
 	}

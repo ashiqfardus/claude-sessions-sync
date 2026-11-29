@@ -2281,3 +2281,49 @@ func TestPruneSkipsAConversationWithAnUnreadableFork(t *testing.T) {
 		t.Errorf("the age rule deleted %d", n)
 	}
 }
+
+// expectOf is what a preview of ids showed.
+func expectOf(t *testing.T, claudeDir string, ids ...string) []pruneExpect {
+	t.Helper()
+	res, err := runPrune(quietStreams(), pruneOpts{ClaudeDir: claudeDir, IDs: ids})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []pruneExpect
+	for _, it := range res.Plan.Remove {
+		out = append(out, pruneExpect{ID: it.ID, LastAt: it.LastAt, Size: it.Size})
+	}
+	if len(out) != len(ids) {
+		t.Fatalf("the preview listed %d of %d", len(out), len(ids))
+	}
+	return out
+}
+
+func TestPruneYesRefusesChangedConversation(t *testing.T) {
+	claudeDir, dest := pruneFixture(t)
+	exp := expectOf(t, claudeDir, oldWeb, oldAPI)
+	conv(t, dest, "-Users-you-dev-web-app", oldWeb, time.Now().AddDate(0, 0, -200), "w1", "w2", "w3") // it grew
+	before := tree(t, dest)
+	_, err := runPrune(quietStreams(), pruneOpts{ClaudeDir: claudeDir, IDs: []string{oldWeb, oldAPI}, Yes: true, Expect: exp})
+	if !errors.Is(err, errChanged) {
+		t.Fatalf("err = %v, want errChanged", err)
+	}
+	if !reflect.DeepEqual(tree(t, dest), before) {
+		t.Error("a refused prune changed the archive")
+	}
+}
+
+func TestPruneYesRefusesMissingConversation(t *testing.T) {
+	claudeDir, dest := pruneFixture(t)
+	exp := expectOf(t, claudeDir, oldWeb)
+	if err := os.Remove(filepath.Join(archive.ProjectsDir(dest), "-Users-you-dev-web-app", oldWeb+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := runPrune(quietStreams(), pruneOpts{ClaudeDir: claudeDir, IDs: []string{oldAPI}, Yes: true, Expect: exp})
+	if !errors.Is(err, errChanged) {
+		t.Fatalf("err = %v, want errChanged", err)
+	}
+	if archivedCopy(dest, "-Users-you-dev-api", oldAPI) == "" {
+		t.Error("the other conversation was deleted")
+	}
+}

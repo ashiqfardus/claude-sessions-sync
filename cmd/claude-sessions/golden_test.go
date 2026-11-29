@@ -318,7 +318,8 @@ var backupMasks = []mask{
 
 // sizeMasks hide a size in bytes other than 0: a copy's page holds the temp folder's
 // path, whose length differs from run to run.
-var sizeMasks = []mask{{`("(size|freed)": )[1-9]\d*`, "${1}<SIZE>"}}
+// A plan's hash holds the copies' sizes and bucket names, which hold the temp paths.
+var sizeMasks = []mask{{`("(size|freed)": )[1-9]\d*`, "${1}<SIZE>"}, {`("planHash": ")[0-9a-f]{64}`, "${1}<HASH>"}}
 
 func TestGoldenChanging(t *testing.T) {
 	// pushed runs args on goldenFixture, unpushed on it before its push.

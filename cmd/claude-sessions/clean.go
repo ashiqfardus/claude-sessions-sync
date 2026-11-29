@@ -1,12 +1,15 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -41,13 +44,17 @@ func cmdClean(args []string) error {
 type cleanOpts struct {
 	ClaudeDir, ArchiveDir string
 	Yes                   bool
+	// ExpectPlan, when not "", is the planHash a preview showed: with Yes, a plan that
+	// hashes differently now deletes nothing. Only the panel sets it.
+	ExpectPlan string
 }
 
 type cleanResult struct {
-	Plan    cleanPlan `json:"plan"`
-	Deleted int       `json:"deleted"`
-	Failed  int       `json:"failed"`
-	Freed   int64     `json:"freed"`
+	Plan     cleanPlan `json:"plan"`
+	PlanHash string    `json:"planHash"`
+	Deleted  int       `json:"deleted"`
+	Failed   int       `json:"failed"`
+	Freed    int64     `json:"freed"`
 }
 
 // runClean lists the duplicate copies, on s, and with o.Yes deletes them.
@@ -80,8 +87,11 @@ func runClean(s streams, o cleanOpts) (cleanResult, error) {
 
 	plan := planClean(dest, s.Err)
 	plan.Remove = nonNil(plan.Remove)
-	res := cleanResult{Plan: plan}
+	res := cleanResult{Plan: plan, PlanHash: planHash(plan)}
 	printCleanPlan(s.Out, plan, o.Yes)
+	if o.Yes && o.ExpectPlan != "" && o.ExpectPlan != res.PlanHash {
+		return res, errChanged
+	}
 	if !o.Yes || len(plan.Remove) == 0 {
 		return res, nil
 	}
@@ -126,6 +136,25 @@ type dupCopy struct {
 	ID     string `json:"id"`
 	In     string `json:"in"`
 	Size   int64  `json:"size"` // the transcript, its own folder and its page
+}
+
+// planHash identifies what a plan would delete: a changed preview hashes differently.
+func planHash(p cleanPlan) string {
+	rm := slices.Clone(p.Remove)
+	slices.SortFunc(rm, func(a, b dupCopy) int {
+		if c := strings.Compare(a.Bucket, b.Bucket); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.ID, b.ID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.In, b.In)
+	})
+	h := sha256.New()
+	for _, c := range rm {
+		fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\n", c.Bucket, c.ID, c.In, c.Size)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 type cleanPlan struct {

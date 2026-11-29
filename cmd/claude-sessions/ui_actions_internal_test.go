@@ -82,6 +82,7 @@ func parityFixture(t *testing.T) parityEnv {
 }
 
 var (
+	planHashRe  = regexp.MustCompile(`("planHash": ")[0-9a-f]{64}`)
 	rfc3339Time = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)`)
 	minuteTime  = regexp.MustCompile(`\d{4}-\d\d-\d\d \d\d:\d\d(:\d\d)?`)
 	fileStamp   = regexp.MustCompile(`\b\d{8}-\d{6}\b`) // a backup's name, a folder of replaced files
@@ -154,6 +155,7 @@ func (e parityEnv) normalText(s string, start time.Time) string {
 		}
 		return m
 	})
+	s = planHashRe.ReplaceAllString(s, "${1}<HASH>") // it holds the twins' own bucket names
 	s = fileStamp.ReplaceAllString(s, "<STAMP>")
 	s = jobSuffix.ReplaceAllString(s, "${1}-<JOB>")
 	roots := map[string]string{"<BASE>": e.base, "<BASE-SLUG>": claude.Slug(e.base)}
@@ -283,6 +285,8 @@ func parityCases() []parityCase {
 				}
 			},
 			cli: args("prune", "--undo", pWeb2), body: body(map[string]any{"ids": []string{pWeb2}})},
+
+		{name: "keep", action: "keep", cli: args("config", "keep", pWeb2), body: body(map[string]any{"ids": []string{pWeb2}})},
 
 		{name: "backup", action: "backup", cli: func(e parityEnv) []string { return []string{"backup", "--out", e.path("backups")} },
 			body: func(e parityEnv) map[string]any { return map[string]any{"out": e.path("backups")} }},
@@ -987,5 +991,51 @@ func TestSetMachineShowsAtOnce(t *testing.T) {
 	var state struct{ Machine string }
 	if getJSON(t, u, cookie, "/api/state", &state); state.Machine != "LAP-7" {
 		t.Errorf("/api/state says %q after set-machine LAP-7", state.Machine)
+	}
+}
+
+func TestPlainErrorShowsRefusal(t *testing.T) {
+	if got := plainError(fmt.Errorf("wrapped: %w", errChanged)); got != string(errChanged) {
+		t.Errorf("plainError = %q, want %q", got, errChanged)
+	}
+}
+
+func TestKeepActionManyIDs(t *testing.T) {
+	isolateUI(t)
+	e := parityFixture(t)
+	u, cookie := actionPanel(t, e.root)
+	kept := func() []string {
+		r, err := archive.LoadRetention(e.dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, k := range r.Keep {
+			out = append(out, k.Session)
+		}
+		return out
+	}
+	if st := runAction(t, u, cookie, "keep", map[string]any{"ids": []string{pWeb1, pWeb2, pNotes}}); !st.OK {
+		t.Fatalf("keep failed: %s", st.Error)
+	}
+	if got := kept(); len(got) != 3 {
+		t.Fatalf("kept %v, want all three", got)
+	}
+}
+
+func TestKeepActionStopsAtABadID(t *testing.T) {
+	isolateUI(t)
+	e := parityFixture(t)
+	u, cookie := actionPanel(t, e.root)
+	st := runAction(t, u, cookie, "keep", map[string]any{"ids": []string{pWeb1, "no-such-project", pNotes}})
+	if st.OK {
+		t.Fatal("keep with a bad id succeeded")
+	}
+	r, err := archive.LoadRetention(e.dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Keep) != 1 || r.Keep[0].Session != pWeb1 {
+		t.Errorf("kept %+v, want only the first", r.Keep)
 	}
 }

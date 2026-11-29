@@ -15,6 +15,7 @@ exit 0
     "waitingSize": 0,
     "unsure": 0
   },
+  "planHash": "<HASH>",
   "deleted": 0,
   "failed": 0,
   "freed": 0
