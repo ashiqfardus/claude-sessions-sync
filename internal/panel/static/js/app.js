@@ -597,6 +597,7 @@ async function poll() {
   try { st = await call('/api/state') } catch { return } // its own request: one asked before a job began would say none runs
   if (!st || n !== polls) return // a later poll's answer is newer than this one
   nav.querySelector('[data-slot="machine"]').textContent = st.machine || ''
+  try { if (!sessionStorage.getItem('cs.tabOpened') && st.now) sessionStorage.setItem('cs.tabOpened', JSON.stringify(st.now)) } catch { /* track() falls back to its own first state */ }
   const queue = Array.isArray(st.queue) ? st.queue : []
   const job = queue.length ? queue[0] : null
   const running = queue.find((q) => q.running)
@@ -623,7 +624,11 @@ async function poll() {
 // recent lists the ended actions in the rail, each linking to the screen it belongs to.
 function recent(list) {
   const box = nav.querySelector('[data-slot="recent"]')
-  const rows = (list || []).map((j) => h('li', null, h('a', { href: screenOf(j) },
+  const ended = (list || []).filter((j) => j.state !== 'removed')
+  const key = ended.map((j) => j.id + (j.ok ? '+' : '-')).join()
+  if (box.dataset.key === key) return // unchanged: keep the keyboard focus in it
+  box.dataset.key = key
+  const rows = ended.map((j) => h('li', null, h('a', { href: screenOf(j) },
     h('span', { class: j.ok ? 'tick' : 'cross', 'aria-hidden': 'true' }, j.ok ? '✔' : '✖'),
     h('span', { class: 'sr' }, j.ok ? 'Done: ' : 'Failed: '), h('span', { class: 'label' }, j.label))))
   box.hidden = !rows.length

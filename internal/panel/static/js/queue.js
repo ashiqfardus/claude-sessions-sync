@@ -15,7 +15,7 @@ export function ordinal(n) {
 // ({id, state, position, ...}); behind another action it also says its place in a toast.
 export async function enqueue(name, body) {
   const s = await api.run(name, body)
-  if (s && s.position > 0) toast(`${s.label || name}: ${ordinal(s.position)} in line.`)
+  if (s && s.position > 0) toast(`${s.label || name}: ${ordinal(s.position + 1)} in line.`)
   return s
 }
 
@@ -61,9 +61,9 @@ export async function track({ owns, button, status, doing, onLine, onProgress, o
   try { st = await api.get('/api/state') } catch { return }
   if (signal && signal.aborted) return
   let opened = keep(TAB)
-  if (!opened) save(TAB, opened = st.now)
+  if (!opened) save(TAB, opened = st.now) // app.js's first poll normally set it already
   const shown = keep(SHOWN) || []
-  const mine = [...(st.queue || []), ...(st.recent || []).filter((s) => s.endedAt > opened && !shown.includes(s.id))]
+  const mine = [...(st.queue || []), ...(st.recent || []).filter((s) => Date.parse(s.endedAt) > Date.parse(opened) && !shown.includes(s.id))]
     .filter((s) => owns(s) && s.state !== 'removed' && !active.has(s.id))
 
   const say = (text, removeId) => {
@@ -77,7 +77,7 @@ export async function track({ owns, button, status, doing, onLine, onProgress, o
     try { await api.post('/api/jobs/remove?id=' + encodeURIComponent(id)); gone.add(id); say('') } catch (e) { toast(e.plain ? e.message : GENERIC) }
   }
   const draw = (s) => {
-    if (s.state === 'waiting') say(`Waiting — ${ordinal(s.position)} in line`, s.id)
+    if (s.state === 'waiting') say(`Waiting — ${ordinal(s.position + 1)} in line`, s.id)
     else if (s.state === 'blocked') say(s.wait)
     else say(doing)
   }
@@ -92,7 +92,7 @@ export async function track({ owns, button, status, doing, onLine, onProgress, o
       busy(false)
       say('')
       const seen = keep(SHOWN) || []
-      if (gone.has(s.id) || seen.includes(s.id)) return
+      if (gone.has(s.id) || r.state === 'removed' || seen.includes(s.id)) return
       save(SHOWN, [...seen, s.id].slice(-50))
       if (onDone) onDone(r)
     }, (e) => {

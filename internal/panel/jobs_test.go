@@ -324,7 +324,7 @@ func TestQueueRemoveBlocked(t *testing.T) {
 	if st.State != "removed" || st.OK || st.Running || st.Error != "" {
 		t.Fatalf("blocked job ended as %+v", st)
 	}
-	if got := readJobEvents(t, br); len(got) != 1 || got[0] != (jobEvent{"done", "", `{"ok":false,"result":null,"error":""}`}) {
+	if got := readJobEvents(t, br); len(got) != 1 || got[0] != (jobEvent{"done", "", `{"ok":false,"result":null,"error":"","state":"removed"}`}) {
 		t.Fatalf("then %v, want done", got)
 	}
 	if r.Busy() {
@@ -515,7 +515,7 @@ func TestServeEventsWaiting(t *testing.T) {
 	}
 	close(release)
 	got := readJobEvents(t, br)
-	want := []jobEvent{{"line", "1", `"x"`}, {"done", "", `{"ok":true,"result":null,"error":""}`}}
+	want := []jobEvent{{"line", "1", `"x"`}, {"done", "", `{"ok":true,"result":null,"error":"","state":"done"}`}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("then:\n got %v\nwant %v", got, want)
 	}
@@ -566,7 +566,7 @@ func TestRunnerStreamsLinesInOrder(t *testing.T) {
 	br := subscribeJob(t, srv, j, "")
 	close(release)
 	got := readJobEvents(t, br)
-	want := []jobEvent{runningEvent, {"line", "1", `"a"`}, {"line", "2", `"b"`}, {"done", "", `{"ok":true,"result":null,"error":""}`}}
+	want := []jobEvent{runningEvent, {"line", "1", `"a"`}, {"line", "2", `"b"`}, {"done", "", `{"ok":true,"result":null,"error":"","state":"done"}`}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("events:\n got %v\nwant %v", got, want)
 	}
@@ -629,7 +629,7 @@ func TestRunnerProgressEvents(t *testing.T) {
 	br := subscribeJob(t, srv, j, "")
 	close(release)
 	got := readJobEvents(t, br)
-	want := []jobEvent{runningEvent, {"progress", "", `"x 1/3"`}, {"progress", "", `"x 2/3"`}, {"done", "", `{"ok":true,"result":null,"error":""}`}}
+	want := []jobEvent{runningEvent, {"progress", "", `"x 1/3"`}, {"progress", "", `"x 2/3"`}, {"done", "", `{"ok":true,"result":null,"error":"","state":"done"}`}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("events:\n got %v\nwant %v", got, want)
 	}
@@ -657,7 +657,7 @@ func TestRunnerKeepsProgressInOrderWithLines(t *testing.T) {
 	for _, e := range readJobEvents(t, br) {
 		got = append(got, e.Event+" "+e.Data)
 	}
-	want := `state {"state":"running","position":0}|progress "p1"|line "first"|progress "p2"|line "second"|done {"ok":true,"result":null,"error":""}`
+	want := `state {"state":"running","position":0}|progress "p1"|line "first"|progress "p2"|line "second"|done {"ok":true,"result":null,"error":"","state":"done"}`
 	if strings.Join(got, "|") != want {
 		t.Fatalf("events:\n got %s\nwant %s", strings.Join(got, "|"), want)
 	}
@@ -705,7 +705,7 @@ func TestRunnerPlainErrorOnly(t *testing.T) {
 	if strings.Contains(body, "secret") {
 		t.Fatalf("the raw error reached the page: %q", body)
 	}
-	want := "event: done\ndata: {\"ok\":false,\"result\":null,\"error\":\"That didn't work. The details are in the log on the Settings page.\"}\n\n"
+	want := "event: done\ndata: {\"ok\":false,\"result\":null,\"error\":\"That didn't work. The details are in the log on the Settings page.\",\"state\":\"failed\"}\n\n"
 	if !strings.HasSuffix(body, want) {
 		t.Fatalf("body %q\ndoes not end with %q", body, want)
 	}
@@ -904,7 +904,7 @@ func TestRunnerSkipsEmptyProgress(t *testing.T) {
 	for _, e := range readJobEvents(t, br) {
 		got = append(got, e.Event+" "+e.Data)
 	}
-	want := `state {"state":"running","position":0}|progress "comparing copies: 1/2"|line "comparing copies: 2/2"|done {"ok":true,"result":null,"error":""}`
+	want := `state {"state":"running","position":0}|progress "comparing copies: 1/2"|line "comparing copies: 2/2"|done {"ok":true,"result":null,"error":"","state":"done"}`
 	if strings.Join(got, "|") != want {
 		t.Fatalf("events:\n got %s\nwant %s", strings.Join(got, "|"), want)
 	}

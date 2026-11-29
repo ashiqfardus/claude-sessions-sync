@@ -585,7 +585,8 @@ func (r *Runner) ServeEvents(w http.ResponseWriter, req *http.Request) {
 			OK     bool   `json:"ok"`
 			Result any    `json:"result"`
 			Error  string `json:"error"`
-		}{j.ok, j.result, j.errText}
+			State  string `json:"state"`
+		}{j.ok, j.result, j.errText, j.state}
 		j.mu.Unlock()
 
 		if show && now != sent {
