@@ -609,7 +609,9 @@ async function poll() {
   strip.hidden = !job
   if (job) {
     const waiting = queue.filter((q) => !q.running).length
-    foot.textContent = strip.firstElementChild.textContent = running ? 'Running: ' + running.label + (waiting ? ` · ${waiting} waiting` : '') : job.wait || 'Waiting: ' + job.label // a state, not the button's words
+    const more = waiting ? ` · ${waiting} waiting` : ''
+    // a state, not the button's words; a head blocked on the automatic backup is running but not yet started
+    foot.textContent = strip.firstElementChild.textContent = job.state === 'blocked' ? (job.wait || 'Waiting: ' + job.label) + more : running ? 'Running: ' + running.label + more : 'Waiting: ' + job.label
     pollTimer = setTimeout(poll, 5000)
   } else if (busy !== false) {
     // The first poll, or a job just ended: the last backup again, read afresh unless a
@@ -624,12 +626,13 @@ async function poll() {
 function recent(list) {
   const box = nav.querySelector('[data-slot="recent"]')
   const ended = (list || []).filter((j) => j.state !== 'removed')
-  const key = ended.map((j) => j.id + (j.ok ? '+' : '-')).join()
+  const key = ended.map((j) => j.id + (j.ok ? '+' : '-') + j.endedAt).join()
   if (box.dataset.key === key) return // unchanged: keep the keyboard focus in it
   box.dataset.key = key
   const rows = ended.map((j) => h('li', null, h('a', { href: screenOf(j) },
     h('span', { class: j.ok ? 'tick' : 'cross', 'aria-hidden': 'true' }, j.ok ? '✔' : '✖'),
-    h('span', { class: 'sr' }, j.ok ? 'Done: ' : 'Failed: '), h('span', { class: 'label' }, j.label))))
+    h('span', { class: 'sr' }, j.ok ? 'Done: ' : 'Failed: '), h('span', { class: 'label' }, j.label),
+    h('span', { class: 'label when' }, when(j.endedAt))), !j.ok && j.error ? h('p', { class: 'label why' }, j.error) : null))
   box.hidden = !rows.length
   box.querySelector('ul').replaceChildren(...rows)
 }

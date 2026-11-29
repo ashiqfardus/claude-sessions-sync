@@ -111,7 +111,7 @@ export async function track({ owns, button, status, doing, onLine, onProgress, o
     }, (e) => {
       active.delete(s.id)
       busy(false)
-      say(e && e.status === 404 ? 'This action was not finished: the panel restarted.' : (e && e.message) || GENERIC)
+      say(e && (e.status === 404 || e.status === 0) ? 'This action was not finished: the panel restarted.' : (e && e.message) || GENERIC)
     })
   }
 }

@@ -282,8 +282,9 @@ register('import', {
           for (const line of shown.length ? [result] : [result, rowsEl.querySelector('td')]) line.append(h('span', { class: 'block small' }, SLOW_WAIT))
         }, SLOW_AFTER)
       }
+      const queuedText = (e) => e.state === 'waiting' ? `Waiting — ${ordinal(e.position + 1)} in line` : e.state === 'blocked' ? e.wait : ''
       const queued = (e) => {
-        const text = e.state === 'waiting' ? `Waiting — ${ordinal(e.position + 1)} in line` : e.state === 'blocked' ? e.wait : ''
+        const text = queuedText(e)
         if (text) { if (!shown.length) message(text); show(result, text) } else looking()
       }
       if (kind === 'preview') queued(s.state ? s : { state: 'running' })
@@ -299,11 +300,21 @@ register('import', {
         result.replaceChildren(text)
         if (Math.floor(pct / 25) > step) { step = Math.floor(pct / 25); say(text) }
       }
-      if (bringing) {
+      // go draws a bring that runs: while it waits, the button keeps its name and the line says the place.
+      let went = false
+      const go = () => {
+        if (went) return
+        went = true
         bringBtn.textContent = 'Bringing in'
         bar.setAttribute('aria-label', 'Bringing in work')
         progress()
       }
+      const bringState = (e) => {
+        const text = queuedText(e)
+        if (text) show(result, text)
+        else go()
+      }
+      if (bringing) bringState(s.state ? s : { state: 'running' })
       const onLine = (line) => {
         if (kind === 'preview' && line.startsWith(SLOW)) { unslow(); show(result, SLOW_TEXT) }
         const m = counted && FILED.exec(line)
@@ -319,7 +330,7 @@ register('import', {
         if (pct == null) bar.removeAttribute('aria-valuenow')
         else { bar.style.setProperty('--p', pct / 100); bar.setAttribute('aria-valuenow', pct) }
       }
-      cur = { onLine, onProgress: kind === 'preview' ? onProgress : null, onState: kind === 'preview' ? queued : null, unslow }
+      cur = { onLine, onProgress: kind === 'preview' ? onProgress : null, onState: kind === 'preview' ? queued : bringing ? bringState : null, unslow }
     }
 
     // ended puts the screen back to rest, whatever way the job went.
@@ -337,6 +348,7 @@ register('import', {
       ended(s, clicked)
       const kind = kindOf(s)
       if (kind.startsWith('restore')) return show(restoreResult, '')
+      if (kind === 'bring') show(result, previewed ? (fresh() ? previewText : STALE) : 'Preview first to see exactly what changes.')
       if (kind === 'preview') {
         if (!shown.length) message('Preview first to see exactly what changes.')
         show(result, previewed ? (fresh() ? previewText : STALE) : 'Preview first to see exactly what changes.')
@@ -462,7 +474,7 @@ register('import', {
     if (!found) {
       const waiting = state && state.queue ? state.queue.length : 0
       if (!summary.conversations && !summary.workFolders) message(EMPTY)
-      else if (waiting) show(result, `Preview first when you are ready: ${waiting} actions are in line`)
+      else if (waiting) show(result, `Preview first when you are ready: ${waiting === 1 ? '1 action is' : `${waiting} actions are`} in line`)
       else preview(null)
     }
     return summary
