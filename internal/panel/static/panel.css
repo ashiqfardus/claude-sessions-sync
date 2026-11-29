@@ -33,7 +33,8 @@ code,.mono{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:12px}
 .recent .cross{color:var(--red)}
 .recent:not([hidden])+.rail-foot{margin-top:12px}
 .rail.narrow .recent+.rail-foot{margin-top:auto}
-.recent .when{margin-left:auto;color:var(--muted);font-size:11.5px}
+.recent a .label{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.recent .when{flex:none;margin-left:auto;color:var(--muted);font-size:11.5px}
 .recent .why{margin:0 0 6px 24px;color:var(--muted);font-size:11.5px;line-height:1.35;overflow-wrap:anywhere}
 .rail.narrow .recent{display:none}
 .rail-foot{margin-top:auto;display:flex;align-items:center;gap:8px;padding:0 8px;font-size:12px;color:var(--muted);white-space:nowrap}
