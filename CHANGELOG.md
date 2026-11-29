@@ -5,6 +5,33 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Changed
+- **The panel queues what you click.** Every click is accepted, first in, first out, and
+  none is refused with "Another action is running". A waiting action says "Waiting — 2nd
+  in line" with a "Remove from line" button, and a toast says its place. Every screen
+  shows its own running, waiting and finished actions: leave the screen, reload, or open a
+  second tab, and it is still there. A result that arrived while you were away shows once,
+  when you come back. The bar and the sidebar say "Running: X · 2 waiting", and the sidebar
+  has a Recent list. Clicking the same action twice adds it once.
+- **Actions that delete check their preview again before they run.** Removing duplicate
+  copies, Delete and Delete old conversations compare the archive with what you
+  previewed. If it changed while the action waited, nothing is deleted and the panel says
+  "Things changed while this waited. Preview again." A delete sent to the panel without a
+  preview is refused the same way.
+- **Actions wait for the automatic backup instead of failing.** One that needs the archive
+  while a backup or import is running says "Waiting for the automatic backup to finish",
+  tries again every 5 seconds, and gives up after 10 minutes with the usual "Try again in a
+  minute".
+- **Stop names the actions it drops.** "Stopped. 2 waiting actions were not run: Back up
+  now, Run full check." A waiting action never starts after Stop.
+- `clean --json` has a `planHash` field, which the panel sends back to check that a
+  preview still holds; the other output is unchanged.
+
+### Fixed
+- **Bring in is enabled again after a preview that ended while you were away.** The page
+  said what would come in but kept Bring in off, and a reload made the page wait for its own
+  preview as "another action". The screen keeps the preview's options and follows it.
+
 ## [0.7.6] - 2026-11-27
 
 ### Changed
