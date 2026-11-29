@@ -3,7 +3,8 @@
 // Preview first (import, or pull to keep their folder names); and From a folder
 // instead (restore). Paths, names and log lines come from the archive: they reach the
 // page only through h().
-import { h, api, follow, toast, register, GENERIC } from './app.js'
+import { h, api, toast, register, GENERIC } from './app.js'
+import { enqueue, track, screenOf } from './queue.js'
 import { combo } from './combo.js'
 import { chooseFolder } from './folders.js'
 
@@ -19,8 +20,6 @@ const WHY = {
 }
 // Projects nothing here matched: skipped until a folder is chosen for them.
 const MISSING = ['not found', 'ambiguous', 'mapped folder missing']
-const KINDS = ['preview', 'bring', 'restore-preview', 'restore']
-const JOB = 'cs.importJob' // this screen's running job, its kind and options, so a reload or a return re-attaches as the same kind
 // shortcut: import's own lines, pinned by its goldens, give the progress; pull prints none, so its bar is indeterminate.
 const FILED = /^[+=] .*: (\d+) filed, \d+ already present(?:, (\d+) updated)?$/
 // doctor's streamingAdvice names sync apps; the page says it without them (Ruling P25).
@@ -44,11 +43,12 @@ const brought = (r) => (r.kind === 'work' ? 0 : (r.filed || 0) + (r.updated || 0
 const what = (n, w) => count(n, 'conversation') + (w ? ' and ' + count(w, 'work folder') : '')
 const unchanged = (k) => (k ? ` ${number(k)} ${k === 1 ? 'is' : 'are'} already here and unchanged.` : '')
 const key = (r) => [r.kind, r.machine, r.bucket, r.recordedPath].join('|')
-const remember = (v) => { try { sessionStorage.setItem(JOB, v) } catch { /* a reload then waits for it without its progress */ } }
-// A reload drops the job's stream as an error. That is no end: the reloaded page follows the job on.
-// Still here a second later, the page was not unloading after all (a cancelled navigation).
-let unloading = false
-for (const ev of ['beforeunload', 'pagehide']) addEventListener(ev, () => { unloading = true; setTimeout(() => { unloading = false }, 1000) })
+// kindOf says what a job on this screen is: the options a preview or Bring in ran with are in its body.
+const kindOf = (s) => {
+  const dry = !!(s.body && s.body.dryRun)
+  if (s.action === 'restore') return dry ? 'restore-preview' : 'restore'
+  return s.action === 'config' ? 'map' : dry ? 'preview' : 'bring'
+}
 
 // within says whether p is dir or inside it, ignoring case, as the work-folder rules do.
 function within(p, dir) {
@@ -194,29 +194,75 @@ register('import', {
       if (again && document.activeElement === document.body) again.focus()
     }
 
-    // run starts an action and follows it. A refusal (a 409 among them) keeps the rows:
+    // As on the other screens: a control running its job is aria-disabled or aria-busy, and
+    // this drops its clicks (Enter and Space too).
+    document.addEventListener('click', (e) => {
+      if (e.target.closest && e.target.closest('[aria-disabled="true"], [aria-busy="true"]')) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+      }
+    }, { capture: true, signal })
+
+    const sent = new Map() // job id -> [action, body] as the options draw them, for a preview to compare
+    let cur = null // the job drawn as running: its line and progress handlers
+    let clicked = null
+
+    // run puts an action in line and follows it. A refusal (a 409 among them) keeps the rows:
     // Bring in's is a toast, restore's goes under its own buttons.
-    async function run(name, body, kind, clicked) {
+    async function run(name, body, kind, button) {
       setBusy(true) // before the request, so a double click starts one job
-      let id
+      let job
       try {
-        ({ id } = await api.run(name, body))
+        job = await enqueue(name, body)
       } catch (e) {
-        setBusy(false, clicked)
+        setBusy(false, button)
         if (signal.aborted) return
         if (kind.startsWith('restore')) return show(restoreResult, plain(e), true)
         toast(plain(e))
         if (kind === 'preview' && !shown.length) message('Preview first to see exactly what changes.')
+        if (kind === 'map') back()
         return
       }
-      watch(id, kind, name, body, clicked)
+      if (signal.aborted) return
+      sent.set(job.id, [name, body])
+      clicked = button
+      begin({ ...job, action: name, body }) // the reply has no body: what was sent is it
+      attach(kind.startsWith('restore') ? 1 : 0, (s) => s.id === job.id)
     }
 
-    // watch follows a job to its end: this screen's own, or another action, which only
-    // keeps the buttons off until it ends and then previews. body is what was sent, when known.
-    async function watch(id, kind, action, body, clicked) {
+    // The place in line and Remove from line show under each button row. A job that is
+    // waiting or running keeps the screen's buttons off (the holders carry track's aria-busy).
+    const status = [slot('queue-status'), slot('restore-status')]
+    const holders = [h('span'), h('span')]
+    const observer = new MutationObserver(() => setBusy(holders.some((x) => x.hasAttribute('aria-busy')), clicked))
+    for (const x of holders) observer.observe(x, { attributes: true, attributeFilter: ['aria-busy'] })
+    signal.addEventListener('abort', () => observer.disconnect())
+    const seen = new Map() // job id -> its Summary, for onDone
+    let found = false
+    // adopt: the jobs found on opening are this screen's, started before it was opened.
+    function attach(i, owns, adopt) {
+      return track({
+        owns: (s) => {
+          if (s.state === 'removed' || !owns(s)) return false
+          seen.set(s.id, s)
+          if (adopt) {
+            found = true
+            // Its options go back on the form, so that once it ends Bring in runs exactly it.
+            if (kindOf(s) === 'preview' && s.body && !sent.has(s.id)) { draw(s.action, s.body); sent.set(s.id, options()) }
+            if (!cur && ['waiting', 'blocked', 'running'].includes(s.state)) begin(s)
+          }
+          return true
+        },
+        button: holders[i], status: status[i], doing: '',
+        onLine: (line) => cur && cur.onLine(line), onProgress: (t) => cur && cur.onProgress && cur.onProgress(t),
+        onDone: (st) => finish(seen.get(st.id), st), onRemoved: (s) => removed(s), signal,
+      })
+    }
+
+    // begin draws a job that is waiting or running: its line, bar and slow-folder note.
+    function begin(s) {
+      const kind = kindOf(s), action = s.action
       setBusy(true)
-      if (kind !== 'other') remember(JSON.stringify({ id, kind, action, body }))
       const bringing = kind === 'bring', of = bringing && previewed ? previewed.total : 0
       const counted = bringing && action !== 'pull' && of > 0
       let done = 0, step = -1, slow = 0
@@ -264,20 +310,37 @@ register('import', {
         if (pct == null) bar.removeAttribute('aria-valuenow')
         else { bar.style.setProperty('--p', pct / 100); bar.setAttribute('aria-valuenow', pct) }
       }
-      let st
-      try {
-        st = await follow(id, { signal, onLine, onProgress: kind === 'preview' ? onProgress : null })
-      } catch (e) {
-        st = { ok: false, error: plain(e) }
-      }
-      unslow()
-      if (!st || unloading) return // the screen or the page has gone; the job goes on, and the rail shows it
-      remember('')
-      if (bringing) bringBtn.textContent = 'Bring in'
+      cur = { onLine, onProgress: kind === 'preview' ? onProgress : null, unslow }
+    }
+
+    // ended puts the screen back to rest, whatever way the job went.
+    function ended(s, button) {
+      if (cur) cur.unslow()
+      cur = null
+      if (kindOf(s) === 'bring') bringBtn.textContent = 'Bring in'
       bar.hidden = true
+      setBusy(false, button)
+      clicked = null
+    }
+
+    // removed: the job was taken out of line, so nothing came of it.
+    function removed(s) {
+      ended(s, clicked)
+      const kind = kindOf(s)
+      if (kind.startsWith('restore')) return show(restoreResult, '')
+      if (kind === 'preview') {
+        if (!shown.length) message('Preview first to see exactly what changes.')
+        show(result, previewed ? (fresh() ? previewText : STALE) : 'Preview first to see exactly what changes.')
+      }
+    }
+
+    // finish shows a job's result, once: here, or on opening when it ended while away.
+    async function finish(s, st) {
+      const kind = kindOf(s), action = s.action, body = (sent.get(s.id) || [])[1], bringing = kind === 'bring'
+      const button = clicked
       if (kind === 'preview') previewed = null // set again below when this one succeeded
-      setBusy(false, clicked)
-      if (kind === 'other') return begin()
+      ended(s, button)
+      if (kind === 'map') return mapped(s, st)
       if (kind.startsWith('restore')) return restored(st, kind === 'restore-preview')
 
       const rows = Array.isArray(st.result) ? st.result : []
@@ -310,6 +373,25 @@ register('import', {
       else toast('Brought in ' + what(n, w), { action: { label: 'See them', run: () => { location.hash = '#/conversations' } } })
     }
 
+    // mapped: where a project or folder goes was saved; preview again.
+    async function mapped(s, st) {
+      if (!st.ok) {
+        toast(st.error || GENERIC)
+        return back()
+      }
+      previewed = null // where things go has changed: Bring in waits for the preview below
+      gate()
+      if (s.body && s.body.action === 'map-folder') { const v = await api.get('/api/settings').catch(() => null); if (v && !signal.aborted) useSettings(v) } // the row's Why follows the new map
+      if (!signal.aborted) preview(null)
+    }
+
+    // back puts focus on the button that was clicked, when the table has it still.
+    function back() {
+      const again = [...rowsEl.querySelectorAll('button')].find((b) => b.dataset.key === refocus)
+      refocus = ''
+      if (again) again.focus()
+    }
+
     function restored(st, dryRun) {
       const r = st.result || {}
       const n = (r.copied || 0) + (r.updated || 0)
@@ -336,29 +418,8 @@ register('import', {
       const folder = await chooseFolder({ title: 'Choose the folder for ' + from, start: r.localPath || undefined })
       if (!folder || signal.aborted) return
       refocus = key(r)
-      const back = () => {
-        const again = [...rowsEl.querySelectorAll('button')].find((b) => b.dataset.key === refocus)
-        refocus = ''
-        if (again) again.focus()
-      }
       if (!FULL.test(folder)) { toast('Choose a full path, such as ~/dev/web-app.'); return back() }
-      setBusy(true)
-      let st
-      try {
-        st = await api.run('config', { action: isWork ? 'map-folder' : 'map', args: isWork ? [r.recordedPath, folder] : [r.bucket, folder] }, { wait: true })
-      } catch (e) {
-        st = { ok: false, error: plain(e) }
-      }
-      setBusy(false)
-      if (signal.aborted) return
-      if (!st.ok) {
-        toast(st.error || GENERIC)
-        return back()
-      }
-      previewed = null // where things go has changed: Bring in waits for the preview below
-      gate()
-      if (isWork) { const s = await api.get('/api/settings').catch(() => null); if (s) useSettings(s) } // the row's Why follows the new map
-      preview(null)
+      run('config', { action: isWork ? 'map-folder' : 'map', args: isWork ? [r.recordedPath, folder] : [r.bucket, folder] }, 'map', null)
     }
 
     rootBtn.addEventListener('click', async () => {
@@ -384,23 +445,17 @@ register('import', {
     restoreBtn.addEventListener('click', () => restore(false))
     restorePreviewBtn.addEventListener('click', () => restore(true))
 
-    // On open: a job already running (a reload, another tab or screen) is followed to its
-    // end; otherwise the preview runs with the options as drawn.
-    function begin() {
-      if (!summary.conversations && !summary.workFolders) return message(EMPTY)
-      preview(null)
+    // On open: this screen's jobs still in line or running are followed, and the ones that
+    // ended while it was away are told once. With none, the preview runs with the options as
+    // drawn, unless other actions are in line: it would wait behind them.
+    await Promise.all([attach(0, (s) => screenOf(s) === '#/import' && s.action !== 'restore', true),
+      attach(1, (s) => s.action === 'restore', true)])
+    if (!found) {
+      const waiting = state && state.queue ? state.queue.length : 0
+      if (!summary.conversations && !summary.workFolders) message(EMPTY)
+      else if (waiting) show(result, `Preview first when you are ready: ${waiting} actions are in line`)
+      else preview(null)
     }
-    const job = state && state.job && state.job.running ? state.job : null
-    if (job) {
-      let mine = {}
-      try { mine = JSON.parse(sessionStorage.getItem(JOB) || '{}') || {} } catch { /* unknown: waited for as another action */ }
-      // The action too: job ids start again at 1 when the panel restarts.
-      const known = mine.id === job.id && mine.action === job.action && KINDS.includes(mine.kind)
-      if (!known) message(`Another action is running: ${job.label}. It will finish first.`)
-      const body = known && mine.body ? mine.body : null
-      if (body && mine.kind === 'preview') draw(job.action, body)
-      watch(job.id, known ? mine.kind : 'other', job.action, body, null)
-    } else begin()
     return summary
   },
 })
