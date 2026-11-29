@@ -3,6 +3,7 @@
 // createTextNode (h() below), never as HTML.
 import { rail } from './rail.js'
 import { chooseFolder } from './folders.js'
+import { screenOf } from './queue.js'
 
 export const GENERIC = "That didn't work. The details are in the log on the Settings page."
 const NO_ARCHIVE = 'No archive folder yet. Choose the folder your sync app keeps in sync.'
@@ -210,6 +211,8 @@ function ended(id, ok) {
 }
 
 export const api = {
+  // post('/api/jobs/remove?id=…') is a plain POST with the token, for the queue helper.
+  post,
   // get('/api/summary', {page: 2}) gives the decoded JSON. Two callers asking for the
   // same URL at once share one request; every summary also updates the rail foot.
   get(path, params) {
@@ -217,8 +220,8 @@ export const api = {
     p.then(() => free(), () => free(false))
     return p
   },
-  // run('push', {dryRun: true}) starts an action and gives {id}; with {wait: true} it
-  // gives the job's final State. A running job answers 409 with a plain error. The
+  // run('push', {dryRun: true}) queues an action and gives {id, state, position}; with {wait: true} it
+  // gives the job's final State. A 409 means the panel is stopping. The
   // button clicked stays busy until the job ends: follow's done, the wait settling, or
   // poll finding it no longer running.
   run: (name, body, { wait } = {}) => {
@@ -235,10 +238,10 @@ function parse(text) {
   try { return JSON.parse(text) } catch { return undefined }
 }
 
-// follow(id, {onLine, onProgress, signal}) streams a job's lines and progress, and gives
+// follow(id, {onLine, onProgress, onState, signal}) streams a job's lines, progress and place in line, and gives
 // {id, ok, result, error, lines} when it is done. Aborting signal (the router aborts a
 // screen's signal when it unmounts) closes the stream and gives null.
-export function follow(id, { onLine, onProgress, signal } = {}) {
+export function follow(id, { onLine, onProgress, onState, signal } = {}) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) return resolve(null)
     const es = new EventSource('/api/jobs/events?id=' + encodeURIComponent(id))
@@ -247,6 +250,7 @@ export function follow(id, { onLine, onProgress, signal } = {}) {
     const end = () => { if (signal) signal.removeEventListener('abort', abort) }
     if (signal) signal.addEventListener('abort', abort)
     es.addEventListener('line', (e) => { const s = parse(e.data); if (typeof s !== 'string') return; lines.push(s); if (onLine) onLine(s) })
+    es.addEventListener('state', (e) => { const s = parse(e.data); if (s && typeof s === 'object' && onState) onState(s) })
     es.addEventListener('progress', (e) => { const s = parse(e.data); if (typeof s === 'string' && onProgress) onProgress(s) })
     es.addEventListener('done', (e) => {
       es.close() // otherwise it reconnects every few seconds (Ruling P20)
@@ -593,14 +597,19 @@ async function poll() {
   try { st = await call('/api/state') } catch { return } // its own request: one asked before a job began would say none runs
   if (!st || n !== polls) return // a later poll's answer is newer than this one
   nav.querySelector('[data-slot="machine"]').textContent = st.machine || ''
-  const job = st.job && st.job.running ? st.job : null
+  const queue = Array.isArray(st.queue) ? st.queue : []
+  const job = queue.length ? queue[0] : null
+  const running = queue.find((q) => q.running)
   const foot = nav.querySelector('[data-slot="foot"]')
-  nav.querySelector('[data-slot="dot"]').classList.toggle('live', !!job)
-  // A job that had started when this poll asked, and is not running now, has ended.
-  for (const [id, j] of jobs) if (j.at <= asked && (!job || job.id !== id)) ended(id)
+  nav.querySelector('[data-slot="dot"]').classList.toggle('live', !!running)
+  // A job that had started when this poll asked, and is not in line now, has ended.
+  const ids = new Set(queue.map((q) => q.id))
+  for (const [id, j] of jobs) if (j.at <= asked && !ids.has(id)) ended(id)
+  recent(st.recent)
   strip.hidden = !job
   if (job) {
-    foot.textContent = strip.firstElementChild.textContent = 'Running: ' + job.label // a state, not the button's words
+    const waiting = queue.filter((q) => !q.running).length
+    foot.textContent = strip.firstElementChild.textContent = running ? 'Running: ' + running.label + (waiting ? ` · ${waiting} waiting` : '') : job.wait || 'Waiting: ' + job.label // a state, not the button's words
     pollTimer = setTimeout(poll, 5000)
   } else if (busy !== false) {
     // The first poll, or a job just ended: the last backup again, read afresh unless a
@@ -609,6 +618,16 @@ async function poll() {
     if (summaryAt < asked) get('/api/summary').catch(() => { /* the foot keeps its text */ })
   }
   busy = !!job
+}
+
+// recent lists the ended actions in the rail, each linking to the screen it belongs to.
+function recent(list) {
+  const box = nav.querySelector('[data-slot="recent"]')
+  const rows = (list || []).map((j) => h('li', null, h('a', { href: screenOf(j) },
+    h('span', { class: j.ok ? 'tick' : 'cross', 'aria-hidden': 'true' }, j.ok ? '✔' : '✖'),
+    h('span', { class: 'sr' }, j.ok ? 'Done: ' : 'Failed: '), h('span', { class: 'label' }, j.label))))
+  box.hidden = !rows.length
+  box.querySelector('ul').replaceChildren(...rows)
 }
 
 // lastBackup keeps a summary's last backup as the rail foot's text, shown unless a job
