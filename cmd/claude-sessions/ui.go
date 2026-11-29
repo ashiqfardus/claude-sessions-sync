@@ -85,11 +85,12 @@ func (u *uiServer) ownPanelFile() panelFile {
 func panelFilePath(root string) string { return filepath.Join(root, "session-sync-base", "panel.json") }
 
 type uiServer struct {
-	root  string
-	opts  uiOpts
-	panel *panel.Server
-	jobs  *panel.Runner
-	logf  func(string, ...any)
+	root    string
+	started string // RFC 3339 with nanoseconds, set once: tabs tell a restarted panel by it
+	opts    uiOpts
+	panel   *panel.Server
+	jobs    *panel.Runner
+	logf    func(string, ...any)
 
 	stop     chan struct{} // closed when the panel is to stop
 	stopOnce sync.Once
@@ -113,7 +114,7 @@ func newUIServer(o uiOpts) (*uiServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := &uiServer{root: root, opts: o, logf: newLogger(root, true, nil), stop: make(chan struct{})}
+	u := &uiServer{root: root, opts: o, started: time.Now().Format(time.RFC3339Nano), logf: newLogger(root, true, nil), stop: make(chan struct{})}
 	// Only for checking the page by hand: a real screen's action can be seen running. A
 	// value that is not a Go duration, or not above 0, leaves it off.
 	if d, err := time.ParseDuration(os.Getenv("CLAUDE_SESSIONS_PANEL_TEST_DELAY")); err == nil && d > 0 {
@@ -579,7 +580,8 @@ func (u *uiServer) apiState(w http.ResponseWriter, r *http.Request) {
 		Queue        []panel.Summary `json:"queue"`
 		Recent       []panel.Summary `json:"recent"`
 		Now          string          `json:"now"`
-	}{version, machineName(), u.opts.FromShortcut, stopping, currentJob(u.jobs), u.jobs.Queue(), u.jobs.Recent(10), time.Now().Format(time.RFC3339)})
+		Started      string          `json:"started"`
+	}{version, machineName(), u.opts.FromShortcut, stopping, currentJob(u.jobs), u.jobs.Queue(), u.jobs.Recent(10), time.Now().Format(time.RFC3339), u.started})
 }
 
 // apiStop stops at once with no job running, else when the job ends (Ruling P12), and

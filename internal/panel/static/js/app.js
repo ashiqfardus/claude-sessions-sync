@@ -3,7 +3,7 @@
 // createTextNode (h() below), never as HTML.
 import { rail } from './rail.js'
 import { chooseFolder } from './folders.js'
-import { screenOf } from './queue.js'
+import { screenOf, syncTab } from './queue.js'
 
 export const GENERIC = "That didn't work. The details are in the log on the Settings page."
 const NO_ARCHIVE = 'No archive folder yet. Choose the folder your sync app keeps in sync.'
@@ -597,7 +597,7 @@ async function poll() {
   try { st = await call('/api/state') } catch { return } // its own request: one asked before a job began would say none runs
   if (!st || n !== polls) return // a later poll's answer is newer than this one
   nav.querySelector('[data-slot="machine"]').textContent = st.machine || ''
-  try { if (!sessionStorage.getItem('cs.tabOpened') && st.now) sessionStorage.setItem('cs.tabOpened', JSON.stringify(st.now)) } catch { /* track() falls back to its own first state */ }
+  try { syncTab(st) } catch { /* track() falls back to its own first state */ }
   const queue = Array.isArray(st.queue) ? st.queue : []
   const job = queue.length ? queue[0] : null
   const running = queue.find((q) => q.running)

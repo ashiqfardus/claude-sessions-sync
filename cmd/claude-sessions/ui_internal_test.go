@@ -584,7 +584,7 @@ func TestUIStateCarriesNoJobLog(t *testing.T) {
 	if _, body := send(t, u, http.MethodGet, u.url("/api/jobs/current"), cookie); strings.TrimSpace(body) != job {
 		t.Errorf("/api/jobs/current = %.200s, want %s", body, job)
 	}
-	if _, body := send(t, u, http.MethodGet, u.url("/api/state"), cookie); len(body) > 512 || !strings.Contains(body, `"job":`+job) {
+	if _, body := send(t, u, http.MethodGet, u.url("/api/state"), cookie); len(body) > 600 || !strings.Contains(body, `"job":`+job) {
 		t.Errorf("/api/state is %d bytes: %.200s", len(body), body)
 	}
 }
@@ -1074,5 +1074,29 @@ func TestStopDropsAJobThatBlocksAfterIt(t *testing.T) {
 	case <-u.stop:
 	case <-time.After(5 * time.Second):
 		t.Error("the panel did not stop once the job was dropped")
+	}
+}
+
+// /api/state's started is the panel's start time, the same on every request: a tab tells a
+// restarted panel (whose job ids begin again) by it.
+func TestUIStateStartedIsFixed(t *testing.T) {
+	u := newTestUI(t, uiOpts{NoOpen: true})
+	runUI(t, u)
+	cookie := login(t, u)
+	started := func() string {
+		_, body := send(t, u, http.MethodGet, u.url("/api/state"), cookie)
+		var v struct{ Started string }
+		if err := json.Unmarshal([]byte(body), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v.Started
+	}
+	a := started()
+	if _, err := time.Parse(time.RFC3339Nano, a); err != nil {
+		t.Fatalf("started = %q: %v", a, err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if b := started(); b != a {
+		t.Errorf("started changed between requests: %q then %q", a, b)
 	}
 }

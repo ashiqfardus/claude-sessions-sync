@@ -616,7 +616,7 @@ register('settings', {
         if (res.ok) r = await res.json()
       } catch { /* told below */ }
       const lost = r && Array.isArray(r.dropped) ? r.dropped : []
-      const dropped = `${lost.length} waiting actions were not run: ${lost.join(', ')}.`
+      const dropped = `${plural(lost.length, 'waiting action')} ${lost.length === 1 ? 'was' : 'were'} not run: ${lost.join(', ')}.`
       if (r && r.stopping === 'after') {
         note.textContent = `Stopping after ${r.label} finishes.` + (lost.length ? ' ' + dropped : '')
       } else if (r && r.stopping === 'now') {

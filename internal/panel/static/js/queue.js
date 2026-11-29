@@ -3,7 +3,7 @@
 // and opened again. The server owns the line; this only reads and draws it.
 import { h, api, toast, follow, GENERIC } from './app.js'
 
-const TAB = 'cs.tabOpened', SHOWN = 'cs.shown'
+const TAB = 'cs.tabOpened', SHOWN = 'cs.shown', START = 'cs.started'
 
 // ordinal(2) is "2nd", ordinal(11) is "11th", ordinal(21) is "21st".
 export function ordinal(n) {
@@ -50,6 +50,18 @@ function save(key, v) {
   try { sessionStorage.setItem(key, JSON.stringify(v)) } catch { /* a result may then show twice: harmless */ }
 }
 
+// syncTab keeps this tab's opening time and the panel's start time (/api/state.started).
+// A different start is a restarted panel, whose job ids begin again: what was shown is
+// forgotten and the tab counts as opened now. app.js's poll calls it too.
+export function syncTab(st) {
+  if (!st || !st.now) return
+  if (st.started && keep(START) !== st.started) {
+    if (keep(START)) sessionStorage.removeItem(SHOWN), sessionStorage.removeItem(TAB)
+    save(START, st.started)
+  }
+  if (!keep(TAB)) save(TAB, st.now)
+}
+
 const active = new Set() // ids some track() already follows
 
 // track({owns, button, status, doing, onLine, onProgress, onDone, signal}) draws the jobs
@@ -60,8 +72,8 @@ export async function track({ owns, button, status, doing, onLine, onProgress, o
   let st
   try { st = await api.get('/api/state') } catch { return }
   if (signal && signal.aborted) return
-  let opened = keep(TAB)
-  if (!opened) save(TAB, opened = st.now) // app.js's first poll normally set it already
+  try { syncTab(st) } catch { /* no storage: the first state's time below */ }
+  const opened = keep(TAB) || st.now
   const shown = keep(SHOWN) || []
   const mine = [...(st.queue || []), ...(st.recent || []).filter((s) => Date.parse(s.endedAt) > Date.parse(opened) && !shown.includes(s.id))]
     .filter((s) => owns(s) && s.state !== 'removed' && !active.has(s.id))
