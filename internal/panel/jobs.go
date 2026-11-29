@@ -105,6 +105,7 @@ type Job struct {
 	position int
 	wait     string
 	cancel   context.CancelFunc // set when the job becomes current
+	closing  bool               // running when the runner closed: a Block drops it
 	endedAt  *time.Time
 	lines    []string // a ring of the last jobLinesKept lines
 	total    int      // lines ever written; line n (from 1) is lines[(n-1)%jobLinesKept]
@@ -265,8 +266,8 @@ func (r *Runner) drop(j *Job) {
 	r.keep(j)
 }
 
-// removeBlocked marks a blocked job removed and cancels its ctx; it ends when its fn
-// returns. j.mu is held.
+// removeBlocked marks a blocked job, or one about to block, removed and cancels its
+// ctx; it ends when its fn returns. j.mu is held.
 func (j *Job) removeBlocked() {
 	j.state, j.wait = stateRemoved, ""
 	j.cancel()
@@ -303,7 +304,8 @@ func (r *Runner) Remove(id string) error {
 
 // Close refuses every later Start and drops the jobs that have changed nothing: the
 // waiting ones, and a blocked current one. It gives the running job, or nil, so the
-// panel can stop now or after that job, and the dropped ones, to name them.
+// panel can stop now or after that job, and the dropped ones, to name them. A running
+// job that blocks afterwards is dropped by Block.
 func (r *Runner) Close() (running *Job, dropped []*Job) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -312,7 +314,7 @@ func (r *Runner) Close() (running *Job, dropped []*Job) {
 		j.mu.Lock()
 		switch j.state {
 		case stateRunning:
-			running = j
+			running, j.closing = j, true
 		case stateBlocked:
 			j.removeBlocked()
 			dropped = append(dropped, j)
@@ -387,11 +389,16 @@ func (r *Runner) Get(id string) *Job {
 
 // Block marks the running job as waiting for something outside the line, which text
 // names. It stays at the head of the line; Remove and Close drop it by cancelling its
-// ctx.
+// ctx. Once Close has run, a job that would wait has changed nothing and is dropped
+// at once the same way, so a stopping panel does not wait for it.
 func (j *Job) Block(text string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.live() {
+	switch {
+	case !j.live():
+	case j.closing:
+		j.removeBlocked()
+	default:
 		j.state, j.wait = stateBlocked, text
 		j.notify()
 	}

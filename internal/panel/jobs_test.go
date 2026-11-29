@@ -1056,3 +1056,31 @@ func TestRunnerSendsTheLatestProgressToALateViewer(t *testing.T) {
 		t.Fatalf("then %v, want only done", got)
 	}
 }
+
+// A job running when the panel stops, which then would wait for something outside the
+// line, has changed nothing: it is dropped at once, not waited for (ruling R7).
+func TestBlockAfterCloseCancels(t *testing.T) {
+	r, _ := newJobRunner()
+	closed := make(chan struct{})
+	j := startSelf(t, r, "push", func(j *Job, ctx context.Context) (any, error) {
+		<-closed
+		j.Block("w")
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return nil, errors.New("Block after Close left the job blocked")
+		}
+	})
+	if running, dropped := r.Close(); running != j || len(dropped) != 0 {
+		t.Fatalf("Close gave running %v, dropped %v; want the job running", running, dropped)
+	}
+	close(closed)
+	st := j.Wait()
+	if st.State != "removed" || st.OK || st.Running || st.Error != "" || st.Wait != "" {
+		t.Errorf("the job ended as %+v, want removed", st.Summary)
+	}
+	if q := r.Queue(); len(q) != 0 {
+		t.Errorf("the queue holds %+v after the job ended", q)
+	}
+}

@@ -1042,3 +1042,37 @@ func TestTestHookDelays(t *testing.T) {
 		t.Errorf("test-sleep with the test variable ended %s: %s", st.State, st.Error)
 	}
 }
+
+// Stop while a locking job runs but has not yet looked at the lock answers "after";
+// when the job then finds the lock held, it is dropped at once and the panel stops.
+func TestStopDropsAJobThatBlocksAfterIt(t *testing.T) {
+	t.Setenv("CLAUDE_SESSIONS_PANEL_TEST_DELAY", "500ms") // holds the job just before its look at the lock
+	u, cookie, _ := lockedPanel(t)
+	called, _ := probeAction(t, "lock-probe", true)
+	j := u.jobs.Get(runPlaced(t, u, cookie, "lock-probe").ID)
+
+	resp, body := send(t, u, http.MethodPost, u.url("/api/stop"), cookie)
+	if want := `{"stopping":"after","label":"lock-probe","dropped":[]}`; resp.StatusCode != http.StatusOK || strings.TrimSpace(body) != want {
+		t.Fatalf("/api/stop during the delay gave %d %s, want %s", resp.StatusCode, body, want)
+	}
+	ended := make(chan panel.State, 1)
+	go func() { ended <- j.Wait() }()
+	select {
+	case st := <-ended:
+		if st.State != "removed" || st.OK || st.Error != "" {
+			t.Errorf("the job ended as %+v, want removed", st.Summary)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the job waited for the lock after Stop")
+	}
+	select {
+	case <-called:
+		t.Error("the job ran after Stop")
+	default:
+	}
+	select {
+	case <-u.stop:
+	case <-time.After(5 * time.Second):
+		t.Error("the panel did not stop once the job was dropped")
+	}
+}
