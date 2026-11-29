@@ -123,8 +123,9 @@ outside the repo.
     - `EndedAt *time.Time \`json:"endedAt,omitempty"\``
   - `Running` stays: true for running or blocked.
   - `State` (the full one) gains the same fields.
-  - `ServeEvents` sends `event: waiting` with `data: {"position":n,"wait":"…"}` on every
-    change while the job is waiting or blocked, then the events of today.
+  - `ServeEvents` sends `event: state` with `data: {"state":…,"position":n,"wait":"…"}` on
+    every change while the job hasn't ended (waiting → blocked → running, a place change, a
+    wait-text change), alongside today's `line`, `progress` and `done` events. (Ruling R5.)
 
 - [ ] **Step 1: Write the failing tests**
   - `TestQueueRunsInOrder`: A blocks on a channel, then B and C are started. Check that `B`
@@ -147,8 +148,8 @@ outside the repo.
   - `TestQueueTrimKeepsUnended`: 25 jobs queued behind a blocked one. Check that
     `len(Queue()) == 26` and `Get` finds every one.
   - `TestQueueRecentNewestFirst`: `Recent(10)` holds only ended jobs, newest first.
-  - `TestServeEventsWaiting`: a waiting job's stream gives `waiting` events with position
-    2 and then 1, then `line`, then `done`.
+  - `TestServeEventsWaiting`: a waiting job's stream gives `state` events (waiting, position
+    2, then waiting, position 1, then running), then `line`, then `done`.
 - [ ] **Step 2: Run** `go test ./internal/panel -run 'Queue|ServeEventsWaiting'`. Expected:
   FAIL.
 - [ ] **Step 3: Implement.**
@@ -314,7 +315,7 @@ outside the repo.
     `<label>: <ordinal> in line.` when the position is above 0.
   - `track({ owns, button, status, doing, onLine, onProgress, onDone, signal })`.
     - **Purpose:** called on mount and after `enqueue`. It draws the tracked job's state,
-      follows its events, and calls `onDone(state)` once per tab, only for jobs ended
+      follows its events (`state`, `line`, `progress`, `done`), and calls `onDone(state)` once per tab, only for jobs ended
       after the tab opened.
     - **`owns(summary)`:** a predicate, true for the screen's own jobs.
     - **The status line:** while waiting, `Waiting — <ordinal> in line` with a
