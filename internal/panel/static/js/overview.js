@@ -1,7 +1,8 @@
 // The Overview (Main.dc.html): the archive and its computers, Back up now and Preview
 // backup, health, storage and recent activity. Archive text (computer names, paths,
 // log lines) reaches the page only as text, through h().
-import { h, icon, api, follow, toast, modal, register, noArchive, when, reducedMotion, GENERIC } from './app.js'
+import { h, icon, api, toast, modal, register, noArchive, when, reducedMotion, GENERIC } from './app.js'
+import { enqueue, track } from './queue.js'
 
 const RING = 'M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0'
 const ICON = {
@@ -44,7 +45,6 @@ const TOTAL = /^would copy \d+ file\(s\), \d+ unchanged\.$/ // push's own count 
 const LISTED = 50 // files the preview lists before "and N more"
 // STEP is push's progress text: "<stage>: n/m" or "<stage>", e.g. "copying conversations: 120/2000".
 const STEP = /^(.*?)(?::\s*(\d+)\s*\/\s*(\d+))?\s*$/
-const PREVIEW = 'cs.previewJob' // the last preview this tab started: its job reads like a backup's
 
 const count = (n, word) => (n === 1 ? '1 ' + word : n.toLocaleString('en-GB') + ' ' + word + 's')
 const plain = (e) => (e && e.plain ? e.message : GENERIC)
@@ -107,7 +107,7 @@ register('overview', {
     let me = null // this computer's row: {c, cell, label, live}
     let progress = null // while a backup runs, its latest progress text ('' before any)
     let firstRun = null // while this computer's first backup runs: its row {row, label}
-    let watching = false // one watcher at a time
+    let drawn = null // 'backup' or 'preview' while its progress is drawn above the cards
     const frames = new Map() // each counting figure's next frame
     // Relative times ("5 min ago") move on once a minute while the screen is open.
     const ticker = setInterval(() => { for (const n of el.querySelectorAll('[data-at]')) stamp(n, n.dataset.at, n.hasAttribute('data-rough')) }, 60000)
@@ -309,74 +309,80 @@ register('overview', {
       loadActivity(true)
     }
 
-    // busy turns both buttons off while any job runs. Disabling the focused one dropped
-    // focus to the page, so focus goes back to the button that was clicked.
-    function busy(on, clicked) {
-      pushBtn.disabled = previewBtn.disabled = on
-      if (!on && clicked && document.activeElement === document.body) clicked.focus()
-    }
-
-    // start runs push, never quiet (Ruling P35); a 409 toasts which action is running.
-    async function start(dryRun) {
-      const btn = dryRun ? previewBtn : pushBtn
-      busy(true) // before the request, so a double click starts one job
-      let id
-      try {
-        ({ id } = await api.run('push', dryRun ? { dryRun: true } : {}))
-      } catch (e) {
-        busy(false, btn)
-        if (!signal.aborted) toast(plain(e))
-        return
-      }
-      if (dryRun) try { sessionStorage.setItem(PREVIEW, id) } catch { /* then a reload shows it as a backup until it ends */ }
-      if (signal.aborted) return // left while it started: the job goes on, and a new Overview finds it
-      watch(id, dryRun ? 'preview' : 'backup', btn)
-    }
-
-    // watch follows a job to its end: a backup, a preview, or another screen's action,
-    // which only keeps both buttons off. The end of a backup is announced by its toast.
-    async function watch(id, kind, clicked) {
-      if (watching) return
-      watching = true
-      busy(true)
-      const mine = kind !== 'other', doing = kind === 'backup' ? 'Backing up' : 'Checking what a backup would copy'
-      if (mine) {
-        stage = ''
-        step('', doing)
-        slot('run').hidden = false
-      }
+    // begin draws a running push's progress: above the cards, and for a backup in this
+    // computer's row too. It is called again with each progress text and draws once.
+    function begin(kind) {
+      if (drawn) return
+      drawn = kind
+      stage = ''
+      step('', DOING[kind])
+      slot('run').hidden = false
       if (kind === 'backup') {
         pushBtn.textContent = 'Backing up'
         progress = ''
         showRun()
       }
-      const onProgress = (text) => {
-        const p = step(text, doing)
+    }
+    function progressOf(kind) {
+      return (text) => {
+        begin(kind)
+        const p = step(text, DOING[kind])
         if (kind !== 'backup') return
         progress = p
         if (me) { me.label.textContent = p; mirror() } else showRun()
       }
-      let st
-      try {
-        st = await follow(id, { signal, onProgress: mine ? onProgress : null })
-      } catch (e) {
-        st = { ok: false, error: plain(e) }
-      }
-      watching = false
-      if (!st) return // the screen has gone; the job goes on, and the rail shows it
+    }
+    function end() {
+      if (!drawn) return
       pushBtn.textContent = 'Back up now'
-      busy(false, clicked)
       slot('run').hidden = true
-      if (kind === 'backup') {
+      if (drawn === 'backup') {
         progress = null
         showRun()
         say('')
       }
-      if (kind === 'other') return refresh()
+      drawn = null
+    }
+    // The end of a backup is announced by its toast; a preview opens its list.
+    function done(kind, st) {
+      end()
+      if (signal.aborted) return
       const res = st.result || {}
-      if (st.ok && res.dryRun) return showPreview(res.copied || 0, st.lines || [])
+      if (kind === 'preview' && st.ok && res.dryRun) return showPreview(res.copied || 0, st.lines || [])
       toast(!st.ok ? st.error || GENERIC : res.copied ? 'Backed up ' + count(res.copied, 'changed file') : 'Nothing new to back up')
       refresh()
+    }
+
+    // Overview owns push without scanHistory (that one is Settings'); dryRun is a preview.
+    const isPush = (dry) => (s) => s.action === 'push' && !(s.body && s.body.scanHistory) && !!(s.body && s.body.dryRun) === dry
+    const GROUPS = [['backup', isPush(false), pushBtn, slot('job-status')], ['preview', isPush(true), previewBtn, slot('preview-status')]]
+    const DOING = { backup: 'Backing up', preview: 'Checking what a backup would copy' }
+    const draw = ([kind, owns, button, status], only) => track({ owns: only || owns, button, status, doing: DOING[kind], onProgress: progressOf(kind), onDone: (st) => done(kind, st), onRemoved: end, signal })
+
+    // As on Settings: a control running its job is aria-disabled or aria-busy, and this
+    // drops its clicks (Enter and Space too) while the request is made and while it runs.
+    document.addEventListener('click', (e) => {
+      if (e.target.closest && e.target.closest('[aria-disabled="true"], [aria-busy="true"]')) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+      }
+    }, { capture: true, signal })
+
+    // start queues push, never quiet (Ruling P35); behind another action it waits its turn.
+    async function start(g) {
+      const btn = g[2]
+      btn.setAttribute('aria-disabled', 'true') // only while the request is made: track() takes over
+      let job
+      try {
+        job = await enqueue('push', g[0] === 'preview' ? { dryRun: true } : {})
+      } catch (e) {
+        if (!signal.aborted) toast(plain(e))
+        return
+      } finally {
+        btn.removeAttribute('aria-disabled')
+      }
+      if (signal.aborted) return // left while it started: the job goes on, and a new Overview finds it
+      draw(g, (s) => s.id === job.id) // only this job: an earlier one of its kind has its own track
     }
 
     function showPreview(n, lines) {
@@ -395,21 +401,14 @@ register('overview', {
       })
     }
 
-    pushBtn.addEventListener('click', () => start(false))
-    previewBtn.addEventListener('click', () => start(true))
+    pushBtn.addEventListener('click', () => start(GROUPS[0]))
+    previewBtn.addEventListener('click', () => start(GROUPS[1]))
     const v = await api.get('/api/summary')
     showSummary(v, true)
     if (!v.problem) loadStorage(true)
     loadHealth()
     loadActivity(false)
-    // A job already running (from another tab, another screen, or before a reload) keeps
-    // both buttons off until it ends; a push shows here as a backup or a preview.
-    api.get('/api/state').then((st) => {
-      const job = st && st.job
-      if (signal.aborted || !job || !job.running) return
-      let mine = null
-      try { mine = sessionStorage.getItem(PREVIEW) } catch { /* unknown: shown as a backup */ }
-      watch(job.id, job.action !== 'push' ? 'other' : job.id === mine ? 'preview' : 'backup')
-    }, () => { /* the rail foot shows any job */ })
+    // Pushes waiting, running or ended since this tab opened (another tab, another visit, a reload).
+    GROUPS.forEach((g) => draw(g))
   },
 })
