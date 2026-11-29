@@ -5,6 +5,8 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-29
+
 ### Changed
 - **The panel queues what you click.** Every click is accepted, first in, first out, and
   none is refused with "Another action is running". A waiting action says "Waiting — 2nd
