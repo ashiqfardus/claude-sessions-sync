@@ -150,7 +150,7 @@ register('storage', {
     // run queues an action and gives its final state; btn is busy and the section's status
     // line says the place in line meanwhile (see track). If the screen is left it never
     // settles: mount() picks the job up again on return.
-    async function run(btn, name, body, doing, onProgress) {
+    async function run(btn, name, body, doing, onProgress, onRemoved) {
       btn.setAttribute('aria-disabled', 'true') // only while the request is made: track() takes over
       let job
       try {
@@ -160,7 +160,7 @@ register('storage', {
       } finally {
         btn.removeAttribute('aria-disabled')
       }
-      return new Promise((done) => track({ owns: (s) => s.id === job.id, button: btn, status: btn.closest('.way').querySelector('.job-status'), doing, onProgress, onDone: done, signal }))
+      return new Promise((done) => track({ owns: (s) => s.id === job.id, button: btn, status: btn.closest('.way').querySelector('.job-status'), doing, onProgress, onDone: done, onRemoved, signal }))
     }
 
     // The counter is read out once, when it is done.
@@ -229,17 +229,17 @@ register('storage', {
     zip.addEventListener('change', async () => {
       const on = zip.checked
       if (zip.hasAttribute('aria-busy')) { zip.checked = !on; return } // one change at a time
-      zipDone(await run(zip, 'config', { action: 'zip-sessions', args: [on ? 'on' : 'off'] }, on ? 'Turning compression on…' : 'Turning compression off…'))
+      zipDone(await run(zip, 'config', { action: 'zip-sessions', args: [on ? 'on' : 'off'] }, on ? 'Turning compression on…' : 'Turning compression off…', null, reload))
     })
 
     paint()
     // Jobs started before this screen was opened: draw the live one, tell the ones that ended away.
     const isClean = (yes) => (s) => s.action === 'clean' && !!(s.body && s.body.yes) === yes
-    for (const [owns, button, doing, onProgress, onDone] of [
+    for (const [owns, button, doing, onProgress, onDone, onRemoved] of [
       [isClean(false), check, 'Comparing copies.', counter, checkDone],
       [isClean(true), remove, 'Removing duplicate copies.', null, (st) => removeDone(st)],
-      [(s) => s.action === 'config' && !!s.body && s.body.action === 'zip-sessions', zip, 'Changing compression…', null, zipDone],
-    ]) track({ owns, button, status: button.closest('.way').querySelector('.job-status'), doing, onProgress, onDone, signal })
+      [(s) => s.action === 'config' && !!s.body && s.body.action === 'zip-sessions', zip, 'Changing compression…', null, zipDone, reload],
+    ]) track({ owns, button, status: button.closest('.way').querySelector('.job-status'), doing, onProgress, onDone, onRemoved, signal })
     return first
   },
 })

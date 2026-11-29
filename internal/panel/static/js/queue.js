@@ -64,11 +64,11 @@ export function syncTab(st) {
 
 const active = new Set() // ids some track() already follows
 
-// track({owns, button, status, doing, onLine, onProgress, onDone, signal}) draws the jobs
+// track({owns, button, status, doing, onLine, onProgress, onDone, onRemoved, signal}) draws the jobs
 // owns(summary) accepts: it follows the one waiting or running (its place in line, or
 // `doing`, in `status`; `button` is busy meanwhile), and the ones that ended since this tab
-// opened and were not shown yet, calling onDone(state) once for each.
-export async function track({ owns, button, status, doing, onLine, onProgress, onDone, signal }) {
+// opened and were not shown yet, calling onDone(state) once for each. A job taken out of line never reaches onDone; onRemoved(summary) is called for it instead.
+export async function track({ owns, button, status, doing, onLine, onProgress, onDone, onRemoved, signal }) {
   let st
   try { st = await api.get('/api/state') } catch { return }
   if (signal && signal.aborted) return
@@ -104,7 +104,8 @@ export async function track({ owns, button, status, doing, onLine, onProgress, o
       busy(false)
       say('')
       const seen = keep(SHOWN) || []
-      if (gone.has(s.id) || r.state === 'removed' || seen.includes(s.id)) return
+      if (gone.has(s.id) || r.state === 'removed') { if (onRemoved) onRemoved(s); return } // taken out of line here or in another tab
+      if (seen.includes(s.id)) return
       save(SHOWN, [...seen, s.id].slice(-50))
       if (onDone) onDone(r)
     }, (e) => {
