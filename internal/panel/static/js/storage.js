@@ -14,6 +14,7 @@ const PARTIAL = "Some of the archive couldn't be read right now, so this may be 
 const and = (names) => new Intl.ListFormat('en-GB', { type: 'conjunction' }).format(names)
 // The server's refusal of a removal whose preview no longer holds (see queue.js's helper docs).
 const CHANGED = 'Things changed while this waited. Preview again.'
+const isBusy = (el) => el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('aria-busy')
 const plain = (e) => (e && e.plain ? e.message : GENERIC)
 // refocus puts focus back on btn when disabling a button dropped it to the page.
 const refocus = (btn) => { if (document.activeElement === document.body && btn.isConnected && !btn.hidden) btn.focus() }
@@ -145,7 +146,16 @@ register('storage', {
       if (!signal.aborted && !v.problem) paint()
     }
 
-    const working = () => check.hasAttribute('aria-busy') || remove.hasAttribute('aria-busy')
+    const working = () => [check, remove].some(isBusy)
+
+    // As on Settings: a control running its job is aria-disabled or aria-busy, and this
+    // drops its clicks (Enter and Space too) while the request is made and while it runs.
+    document.addEventListener('click', (e) => {
+      if (e.target.closest && e.target.closest('[aria-disabled="true"], [aria-busy="true"]')) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+      }
+    }, { capture: true, signal })
 
     // run queues an action and gives its final state; btn is busy and the section's status
     // line says the place in line meanwhile (see track). If the screen is left it never
@@ -228,7 +238,7 @@ register('storage', {
 
     zip.addEventListener('change', async () => {
       const on = zip.checked
-      if (zip.hasAttribute('aria-busy')) { zip.checked = !on; return } // one change at a time
+      if (isBusy(zip)) { zip.checked = !on; return } // one change at a time
       zipDone(await run(zip, 'config', { action: 'zip-sessions', args: [on ? 'on' : 'off'] }, on ? 'Turning compression on…' : 'Turning compression off…', null, reload))
     })
 
