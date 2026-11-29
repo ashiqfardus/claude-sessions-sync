@@ -672,8 +672,12 @@ func TestDoubleSubmitStartsOneJob(t *testing.T) {
 	if !pruned.OK {
 		t.Fatalf("the prune failed: %s\n%s", pruned.Error, strings.Join(pruned.Lines, "\n"))
 	}
-	if st := waiting.Wait(); !st.OK || !st.EndedAt.After(*pruned.EndedAt) {
-		t.Errorf("config show ended as %+v, want done after the prune", st.Summary)
+	if st := waiting.Wait(); !st.OK {
+		t.Errorf("config show ended as %+v, want done", st.Summary)
+	}
+	// Recent is in end order, so no clock tick can make the two look simultaneous.
+	if r := u.jobs.Recent(2); len(r) != 2 || r[0].ID != ids[2] || r[1].ID != ids[0] {
+		t.Errorf("Recent(2) = %+v, want config show ended after the prune", r)
 	}
 	var list struct{ Entries []archive.DeletedEntry }
 	if err := json.Unmarshal([]byte(mustReadFile(t, filepath.Join(archive.DeletedDir(e.dest), "LAP-1.json"))), &list); err != nil {
