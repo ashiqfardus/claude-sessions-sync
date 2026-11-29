@@ -5,6 +5,7 @@
 import { h, icon, api, toast, confirmDialog, register, noArchive, when, GENERIC } from './app.js'
 import { combo } from './combo.js'
 import { pager } from './pager.js'
+import { enqueue, track } from './queue.js'
 
 // Every filter as /api/conversations takes it, with its default. Defaults are left out of
 // the hash and the request; limit 50 is the server's own default.
@@ -85,7 +86,8 @@ register('conversations', {
     signal.addEventListener('abort', () => toolsH.disconnect())
     const bar = slot('selection'), keepBtn = slot('keep'), delBtn = slot('delete')
     const selected = new Map() // id -> row, of the rows shown
-    let shown = [], seq = 0, timer, busy = '' // busy: what the running action is doing, said in the bar
+    let shown = [], seq = 0, timer
+    const jobStatus = slot('job-status')
 
     // The combos. A value from an older link that no option has any more stays shown.
     const lists = {
@@ -229,12 +231,12 @@ register('conversations', {
       all.indeterminate = n > 0 && n < shown.length
       let bytes = 0
       for (const r of selected.values()) bytes += r.size
-      const text = busy || (n ? `${number(n)} selected, ${size(bytes)}` : '')
+      const text = n ? `${number(n)} selected, ${size(bytes)}` : ''
       if (n) slot('selected').textContent = text
       slot('selected-say').textContent = text // a live region outside the bar, which is hidden until now
       bar.hidden = !n
-      keepBtn.disabled = !!busy || keepPaused
-      delBtn.disabled = !!busy || blocked
+      keepBtn.disabled = keepPaused
+      delBtn.disabled = blocked
     }
 
     all.addEventListener('change', () => {
@@ -257,51 +259,51 @@ register('conversations', {
     // After an action the bar is gone: focus goes to the control after it.
     const refocus = () => { if (!el.contains(document.activeElement) || bar.contains(document.activeElement)) (tableBox.hidden ? el : all).focus() }
 
-    // Add to Never delete keeps each one in turn, as `config keep <id>` does. Each request
-    // waits for its job, so the list finishes even if the screen goes meanwhile.
-    keepBtn.addEventListener('click', async () => {
-      const rows = [...selected.values()]
-      busy = `Adding ${plural(rows.length)} to Never delete…`
-      mark()
-      let added = 0, err = ''
-      for (const r of rows) {
-        try {
-          const st = await api.run('config', { action: 'keep', args: [r.id] }, { wait: true })
-          if (!st.ok) { err = st.error || GENERIC; break }
-          added++
-        } catch (e) {
-          err = plain(e)
-          break
-        }
+    // As on Settings and Storage: a control running its job is aria-disabled or aria-busy,
+    // and this drops its clicks (Enter and Space too) while the request is made and while it runs.
+    document.addEventListener('click', (e) => {
+      if (e.target.closest && e.target.closest('[aria-disabled="true"], [aria-busy="true"]')) {
+        e.preventDefault()
+        e.stopImmediatePropagation()
       }
-      busy = ''
-      const said = added ? `Added ${plural(added)} to Never delete` : ''
-      toast(said && err ? said + '. ' + err : said || err)
+    }, { capture: true, signal })
+
+    // run queues an action and gives its final state; btn is busy and the status line says
+    // the place in line meanwhile (see track). If the screen is left it never settles: mount()
+    // picks the job up again on return.
+    async function run(btn, name, body, doing) {
+      btn.setAttribute('aria-disabled', 'true') // only while the request is made: track() takes over
+      let job
+      try {
+        job = await enqueue(name, body)
+      } catch (e) {
+        return { ok: false, error: plain(e) }
+      } finally {
+        btn.removeAttribute('aria-disabled')
+      }
+      return new Promise((done) => track({ owns: (s) => s.id === job.id, button: btn, status: jobStatus, doing, onDone: done, signal }))
+    }
+
+    const KEEPING = 'Adding to Never delete…', CHECKING = 'Checking what would be deleted…', DELETING = 'Deleting…', RESTORING = 'Restoring…'
+
+    // One queued keep adds them all; a failure says how many were kept first.
+    async function keepDone(st) {
+      const added = st.ok && st.result ? st.result.kept : 0
+      toast(st.ok ? `Added ${plural(added)} to Never delete` : st.error || GENERIC)
       if (signal.aborted) return
       await load()
       refocus()
+    }
+
+    keepBtn.addEventListener('click', async () => {
+      if (!selected.size) return
+      keepDone(await run(keepBtn, 'keep', { ids: [...selected.keys()] }, KEEPING))
     })
 
-    delBtn.addEventListener('click', async () => {
-      const rows = [...selected.values()], ids = rows.map((r) => r.id), kept = rows.filter((r) => r.kept).length
-      const title = 'Delete ' + plural(ids.length)
-      // Provider wording only when the provider is known (Ruling P25).
-      const body = `They are removed from the archive in ${provider || 'your sync folder'}. Your computers keep their own copies` +
-        (provider === 'Google Drive' ? ', and Google Drive keeps the files in its trash for 30 days.' : '.') +
-        (kept ? ` ${number(kept)} of these ${kept === 1 ? 'is' : 'are'} on Never delete and will be skipped.` : '')
-      const items = rows.map((r) => titleOf(r) + (r.kept ? ' (Never delete, skipped)' : ''))
-      if (!await confirmDialog({ title, body, items, confirm: title, danger: true })) return
-      busy = `Deleting ${plural(ids.length)}…`
-      mark()
-      let st
-      try {
-        st = await api.run('prune', { ids, yes: true }, { wait: true })
-      } catch (e) {
-        st = { ok: false, error: plain(e) }
-      }
-      busy = ''
-      // A run that fails partway still says what it deleted (Ruling P44).
+    // deleteDone tells a deletion's result. A run that fails partway still says what it deleted (Ruling P44).
+    async function deleteDone(st) {
       const res = st.result || {}, n = res.deleted || 0, skipped = (res.plan && res.plan.kept) || 0
+      const ids = ((res.plan && res.plan.remove) || []).map((r) => r.id)
       let text = `Deleted ${plural(n)} from the archive` + (skipped ? `. ${plural(skipped)} on Never delete ${skipped === 1 ? 'was' : 'were'} skipped` : '')
       if (!st.ok) text = (n ? text + '. ' : '') + (st.error || GENERIC)
       if (!signal.aborted) await load()
@@ -310,22 +312,46 @@ register('conversations', {
       const undo = n && document.querySelector('#toasts .toast button')
       if (undo && !signal.aborted) undo.focus()
       else if (!signal.aborted) refocus()
+    }
+
+    // Delete previews first, then deletes exactly what the preview listed: the server
+    // refuses if any of it changed while the second job waited.
+    delBtn.addEventListener('click', async () => {
+      const rows = [...selected.values()], byId = new Map(rows.map((r) => [r.id, r]))
+      const dry = await run(delBtn, 'prune', { ids: rows.map((r) => r.id) }, CHECKING)
+      if (!dry.ok) return toast(dry.error || GENERIC)
+      const plan = (dry.result && dry.result.plan) || {}, remove = plan.remove || [], skipped = plan.kept || 0
+      if (!remove.length) return toast(skipped ? `Nothing to delete: ${plural(skipped)} ${skipped === 1 ? 'is' : 'are'} on Never delete.` : 'Nothing to delete.')
+      const title = 'Delete ' + plural(remove.length)
+      // Provider wording only when the provider is known (Ruling P25).
+      const body = `They are removed from the archive in ${provider || 'your sync folder'}. Your computers keep their own copies` +
+        (provider === 'Google Drive' ? ', and Google Drive keeps the files in its trash for 30 days.' : '.') +
+        (skipped ? ` ${number(skipped)} on Never delete will be skipped.` : '')
+      const items = remove.map((r) => (byId.has(r.id) ? titleOf(byId.get(r.id)) : 'Conversation ' + r.id.slice(0, 8)))
+      if (signal.aborted || !await confirmDialog({ title, body, items, confirm: title, danger: true })) return
+      deleteDone(await run(delBtn, 'prune', { ids: remove.map((r) => r.id), yes: true, expect: remove.map(({ id, lastAt, size }) => ({ id, lastAt, size })) }, DELETING))
     })
 
-    async function restore(ids) {
-      let st
-      try {
-        st = await api.run('prune-undo', { ids }, { wait: true })
-      } catch (e) {
-        st = { ok: false, error: plain(e) }
-      }
+    async function restoreDone(st, count) {
       if (!st.ok) toast(st.error || GENERIC)
-      else toast(`Restored ${plural(st.result && Array.isArray(st.result.undone) ? st.result.undone.length : ids.length)}. Each comes back at the next backup of a computer that still has it.`)
+      else toast(`Restored ${plural(st.result && Array.isArray(st.result.undone) ? st.result.undone.length : count)}. Each comes back at the next backup of a computer that still has it.`)
       if (signal.aborted) return
       if (st.ok) await load()
       // Focus left with the toast's Restore button: it goes to the list, not the page.
       if (document.activeElement === el || document.activeElement === document.body) (tableBox.hidden ? el.querySelector('h1') : all).focus()
     }
+    async function restore(ids) { restoreDone(await run(delBtn, 'prune-undo', { ids }, RESTORING), ids.length) }
+
+    // Jobs started before this screen was opened: draw the live one, tell the ones that ended away.
+    // A preview that ended away has no rows to confirm against: say so, and nothing is deleted.
+    const isPrune = (yes) => (s) => s.action === 'prune' && !!s.body && !!s.body.ids && !s.body.olderThanDays && !!s.body.yes === yes
+    const away = () => toast('A preview finished while you were away. Select the conversations and choose Delete again.')
+    for (const [owns, button, doing, onDone] of [
+      [(s) => s.action === 'keep', keepBtn, KEEPING, keepDone],
+      [isPrune(false), delBtn, CHECKING, away],
+      [isPrune(true), delBtn, DELETING, deleteDone],
+      [(s) => s.action === 'prune-undo', delBtn, RESTORING, (st) => restoreDone(st, 0)],
+    ]) track({ owns, button, status: jobStatus, doing, onDone, signal })
 
     paint(first)
     return first

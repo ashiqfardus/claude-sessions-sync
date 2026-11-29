@@ -286,7 +286,7 @@ func parityCases() []parityCase {
 			},
 			cli: args("prune", "--undo", pWeb2), body: body(map[string]any{"ids": []string{pWeb2}})},
 
-		{name: "keep", action: "keep", cli: args("config", "keep", pWeb2), body: body(map[string]any{"ids": []string{pWeb2}})},
+		// keep is not here: its result is {"kept": n}, not config keep's (TestKeepActionKeepsEach).
 
 		{name: "backup", action: "backup", cli: func(e parityEnv) []string { return []string{"backup", "--out", e.path("backups")} },
 			body: func(e parityEnv) map[string]any { return map[string]any{"out": e.path("backups")} }},
@@ -507,7 +507,7 @@ func TestPanelMatchesCLIJSON(t *testing.T) {
 func TestEveryActionHasAParityCase(t *testing.T) {
 	var want, got, configs []string
 	for name := range uiActions {
-		if name != "open-log" { // it opens a file in another program: there is no CLI for it
+		if name != "open-log" && name != "keep" { // open-log opens a file in another program; keep's result is its own, {"kept": n}
 			want = append(want, name)
 		}
 	}
@@ -1017,6 +1017,8 @@ func TestKeepActionManyIDs(t *testing.T) {
 	}
 	if st := runAction(t, u, cookie, "keep", map[string]any{"ids": []string{pWeb1, pWeb2, pNotes}}); !st.OK {
 		t.Fatalf("keep failed: %s", st.Error)
+	} else if string(st.Result) != `{"kept":3}` {
+		t.Errorf("result %s, want kept 3", st.Result)
 	}
 	if got := kept(); len(got) != 3 {
 		t.Fatalf("kept %v, want all three", got)
@@ -1030,6 +1032,9 @@ func TestKeepActionStopsAtABadID(t *testing.T) {
 	st := runAction(t, u, cookie, "keep", map[string]any{"ids": []string{pWeb1, "no-such-project", pNotes}})
 	if st.OK {
 		t.Fatal("keep with a bad id succeeded")
+	}
+	if !strings.HasPrefix(st.Error, "Kept 1 of 3; the 2nd could not be kept: ") {
+		t.Errorf("error %q does not say how many were kept", st.Error)
 	}
 	r, err := archive.LoadRetention(e.dest)
 	if err != nil {

@@ -340,15 +340,15 @@ var uiActions = map[string]uiAction{
 	}).lockedWhen(lockAlways),
 	// Config keep takes no archive lock, so this one has no Locks.
 	"keep": action("Never delete", true, func(u *uiServer, b keepBody, s streams) (any, error) {
-		var res any
+		kept := 0
 		for _, id := range b.IDs { // stops at the first it refuses; the ones before stay kept
-			r, err := runConfig(s, configOpts{ClaudeDir: u.root, Action: "keep", Args: []string{id}})
-			if err != nil {
-				return nil, err
+			if _, err := runConfig(s, configOpts{ClaudeDir: u.root, Action: "keep", Args: []string{id}}); err != nil {
+				// The sentence reaches the page: how many were kept, and why the next was not.
+				return nil, refusal(fmt.Sprintf("Kept %d of %d; the %s could not be kept: %s", kept, len(b.IDs), ordinalWord(kept+1), plainError(err)))
 			}
-			res = r
+			kept++
 		}
-		return res, nil
+		return map[string]int{"kept": kept}, nil
 	}),
 	"backup": action("Full backup file", true, func(u *uiServer, b backupBody, s streams) (any, error) {
 		return runBackup(s, backupOpts{ClaudeDir: u.root, Out: expandHome(b.Out), DryRun: b.DryRun})
@@ -580,4 +580,15 @@ func activityText(name string, result any) string {
 		return configActivity[r.Action]
 	}
 	return ""
+}
+
+// ordinalWord is "1st", "2nd", "3rd", "11th": the page's own ordinal form.
+func ordinalWord(n int) string {
+	suffix := "th"
+	if t := n % 100; t < 11 || t > 13 {
+		if d := n % 10; d >= 1 && d <= 3 {
+			suffix = []string{"th", "st", "nd", "rd"}[d]
+		}
+	}
+	return fmt.Sprintf("%d%s", n, suffix)
 }
