@@ -65,8 +65,8 @@ func AcquireLock(claudeRoot string) (*Lock, error) {
 		return nil, ErrLockHeld
 	}
 	age := time.Since(info.ModTime())
-	pid, hasPID := parseLockPID(raw)
-	if age < StaleLockAfter && (!hasPID || processAlive(pid)) {
+	pid, _ := parseLockPID(raw)
+	if lockLive(raw, age) {
 		return nil, fmt.Errorf("%w (pid %d, %s old)", ErrLockHeld, pid, age.Round(time.Second))
 	}
 
@@ -85,6 +85,28 @@ func AcquireLock(claudeRoot string) (*Lock, error) {
 		return nil, fmt.Errorf("%w: taken while breaking a stale one", ErrLockHeld)
 	}
 	return l, nil
+}
+
+// lockLive is the one rule for a lock file's holder still counting as running: a
+// recent heartbeat, and either no pid recorded or that pid alive.
+func lockLive(raw []byte, age time.Duration) bool {
+	pid, hasPID := parseLockPID(raw)
+	return age < StaleLockAfter && (!hasPID || processAlive(pid))
+}
+
+// LockHeld reports whether AcquireLock would find the lock held, without taking,
+// breaking or touching it - a stale lock is left for the next AcquireLock to break.
+func LockHeld(claudeRoot string) bool {
+	path := filepath.Join(claudeRoot, "session-sync.lock")
+	raw, readErr := os.ReadFile(path)
+	if os.IsNotExist(readErr) {
+		return false
+	}
+	info, statErr := os.Stat(path)
+	if readErr != nil || statErr != nil {
+		return !os.IsNotExist(statErr) // unreadable but present: as AcquireLock, assume held
+	}
+	return lockLive(raw, time.Since(info.ModTime()))
 }
 
 // ErrLockHeld means another run holds the lock right now.

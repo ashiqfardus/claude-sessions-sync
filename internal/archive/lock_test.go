@@ -218,3 +218,51 @@ func TestRemoveOrphanTempsKeepsAUsersTmpFile(t *testing.T) {
 		t.Errorf("the user's .tmp-notes was removed: %v", err)
 	}
 }
+
+func TestLockHeldFreeWhenNoFile(t *testing.T) {
+	if LockHeld(t.TempDir()) {
+		t.Error("no lock file should read as free")
+	}
+}
+
+func TestLockHeldWhileTaken(t *testing.T) {
+	root := t.TempDir()
+	l, err := AcquireLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !LockHeld(root) {
+		t.Error("a taken lock should read as held")
+	}
+	l.Release()
+	if LockHeld(root) {
+		t.Error("a released lock should read as free")
+	}
+}
+
+// LockHeld only looks: a stale lock reads as free but is left for AcquireLock to break.
+func TestLockHeldStaleIsFree(t *testing.T) {
+	old := time.Now().Add(-2 * StaleLockAfter)
+	for name, c := range map[string]struct {
+		body string
+		age  time.Time
+	}{
+		"old":      {"1 abc 2026-09-15T08:41:26Z\n", old},
+		"dead pid": {fmt.Sprintf("%d abc 2026-09-15T08:41:26Z\n", deadPID(t)), time.Now()},
+	} {
+		root := t.TempDir()
+		path := filepath.Join(root, "session-sync.lock")
+		if err := os.WriteFile(path, []byte(c.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, c.age, c.age); err != nil {
+			t.Fatal(err)
+		}
+		if LockHeld(root) {
+			t.Errorf("%s: a stale lock should read as free", name)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%s: LockHeld must not touch the lock file: %v", name, err)
+		}
+	}
+}
