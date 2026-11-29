@@ -486,7 +486,7 @@ button.health-sum:focus-visible{outline-offset:-3px} /* inside the card, whose c
 .log{margin:0;padding:14px 16px;background:var(--ink);color:#DDE5E1;border-radius:12px;overflow-x:auto;line-height:1.65}
 [data-slot=auto-state]>svg{flex:none;align-self:flex-start;margin-top:2px} /* beside a long sentence it must not shrink */
 /* A control running its job: aria-disabled keeps it focusable (Settings' click guard drops its clicks). */
-.btn[aria-disabled=true],.switch[aria-disabled=true],.check[aria-disabled=true]{opacity:.55;cursor:progress}
+.btn[aria-disabled=true],.switch[aria-disabled=true],.check[aria-disabled=true],.switch[aria-busy=true],.check[aria-busy=true]{opacity:.55;cursor:progress}
 .btn[aria-disabled=true]:active{transform:none}
 .log{max-height:24em;overflow-y:auto}
 .log:focus-visible{outline-color:#9FD3C0} /* on --ink, as .archive's */

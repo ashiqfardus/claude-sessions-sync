@@ -86,7 +86,7 @@ export async function track({ owns, button, status, doing, onLine, onProgress, o
     active.add(s.id)
     const live = ['waiting', 'blocked', 'running'].includes(s.state)
     if (live) { draw(s); busy(true) }
-    follow(s.id, { signal, onLine, onProgress, onState: draw }).then((r) => {
+    follow(s.id, { signal, onLine, onProgress, onState: (e) => draw({ id: s.id, ...e }) }).then((r) => {
       active.delete(s.id)
       if (!r) return // the screen went
       busy(false)

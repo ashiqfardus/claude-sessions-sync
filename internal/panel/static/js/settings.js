@@ -3,9 +3,10 @@
 // pages, the full backup file, the log and About. Each control runs the CLI's command
 // as a panel action, then reads the page again. Names, paths and log lines come from
 // the archive or this computer: they reach the page only through h() and textContent.
-import { h, icon, api, follow, toast, modal, confirmDialog, register, noArchive, chooseArchive, ownFolder, when, allowExternal, README, GENERIC } from './app.js'
+import { h, icon, api, toast, modal, confirmDialog, register, noArchive, chooseArchive, ownFolder, when, allowExternal, README, GENERIC } from './app.js'
 import { combo } from './combo.js'
 import { chooseFolder } from './folders.js'
+import { enqueue, track, screenOf } from './queue.js'
 
 allowExternal(README) // the About link, the panel's only link to another site (Ruling P32)
 
@@ -56,28 +57,29 @@ function leftOutBy(projects, pattern) {
   return q ? projects.filter((p) => [...(p.buckets || []), ...(p.paths || []).map((x) => x.path)].some((s) => s.toLowerCase().includes(q))) : []
 }
 
-// run waits for an action. While it runs, btn is aria-disabled, which keeps the focus on
-// it (the screen's click guard ignores it), and the section's status line says doing. A
-// refusal (409) or a failure shows its plain sentence, in error when given, and gives null.
-async function run(btn, name, body, doing, { error } = {}) {
+// run queues an action and waits for it, here on this screen. While it waits or runs, btn is
+// busy and the section's status line (or `status`) says where it is; see track(). A failure
+// shows its plain sentence, in error when given, and gives null. If the screen is left, or
+// the job is taken out of line, it never settles: mount() picks the job up again on return.
+let leave = null // the mounted screen's signal, for run() and track()
+async function run(btn, name, body, doing, { error, status, onLine } = {}) {
   const section = btn.closest('section, .dialog')
-  const status = section && section.querySelector('.job-status')
-  btn.setAttribute('aria-disabled', 'true')
-  if (status) status.textContent = doing
+  status = status || (section && section.querySelector('.job-status'))
+  const fail = (text) => { if (error) { error.textContent = text; error.hidden = false } else toast(text) }
+  btn.setAttribute('aria-disabled', 'true') // only while the request is made: track() takes over
   if (error) error.hidden = true
-  let st
+  let job
   try {
-    st = await api.run(name, body, { wait: true })
+    job = await enqueue(name, body)
   } catch (e) {
-    st = { ok: false, error: plain(e) }
+    fail(plain(e))
+    return null
+  } finally {
+    btn.removeAttribute('aria-disabled')
   }
-  btn.removeAttribute('aria-disabled')
-  if (status) status.textContent = ''
+  const st = await new Promise((done) => track({ owns: (s) => s.id === job.id, button: btn, status, doing, onLine, onDone: done, signal: leave }))
   if (st.ok) return st
-  if (error) {
-    error.textContent = st.error || GENERIC
-    error.hidden = false
-  } else toast(st.error || GENERIC)
+  fail(st.error || GENERIC)
   return null
 }
 const config = (btn, doing, action, ...args) => run(btn, 'config', { action, args }, doing)
@@ -115,6 +117,7 @@ function mapDialog(title, label, options, add) {
 
 register('settings', {
   async mount(el, params, signal) {
+    leave = signal
     const slot = (name) => el.querySelector(`[data-slot="${name}"]`)
     // Change folder is in the card that the no-archive state replaces: found before that.
     const card = slot('archive'), changeFolder = slot('change-folder'), nameInput = slot('name'), renameBtn = slot('rename'), pre = slot('log')
@@ -127,7 +130,7 @@ register('settings', {
     // A control running its job is aria-disabled, not disabled, so it keeps the focus;
     // this guard drops its clicks, Enter and Space included (Space on a switch too).
     document.addEventListener('click', (e) => {
-      if (e.target.closest && e.target.closest('[aria-disabled="true"]')) {
+      if (e.target.closest && e.target.closest('[aria-disabled="true"], [aria-busy="true"]')) {
         e.preventDefault()
         e.stopImmediatePropagation()
       }
@@ -345,7 +348,65 @@ register('settings', {
       await reload(slot('add-folder'))
     }
 
+    // What the full check, the backup file and the preview leave on the page. They also run
+    // when the job ended while this screen was away; see the groups below.
+    let firstLine = true // the log box takes the check's report in place of the log
+    function checkLine(line) {
+      if (firstLine) { pre.textContent = ''; firstLine = false }
+      pre.append(line + '\n')
+      pre.scrollTop = pre.scrollHeight
+    }
+    function checked(st) {
+      if (firstLine && st.lines && st.lines.length) st.lines.forEach(checkLine)
+      const r = st.result || {}
+      toast(r.failures || r.warnings ? `Full check done: ${plural(r.failures, 'problem')} and ${plural(r.warnings, 'warning')}. Its report is in the log box.`
+        : 'Full check done: everything is in order.')
+    }
+    function showPreview(st) {
+      const r = st.result || {}
+      slot('backup-result').textContent = `${plural(r.files, 'file')}, ${plural(r.transcripts, 'conversation')}`
+    }
+    function showBackup(st) {
+      const t = (st.result && st.result.target) || ''
+      slot('backup-result').textContent = t ? 'Saved as ' + t : ''
+      toast(`Created backup file ${t.split(/[\\/]/).pop()}.`)
+    }
+
+    // Each section draws its own jobs when the screen opens: one that waits or runs, and one
+    // that ended while the screen was away (its result shows once). A group is the jobs
+    // owns() accepts, the control that started them, and what to do when one ends.
+    const is = (action, pred) => (s) => screenOf(s) === '#/settings' && s.action === action && (!pred || pred(s.body || {}))
+    const cfg_ = (...names) => is('config', (b) => names.includes(b.action))
+    const groups = [
+      [cfg_('set-destination'), changeFolder, 'Changing the archive folder…', (st) => { toast(ownFolder(st, tilde) || 'Changed the archive folder.'); return reload(changeFolder) }],
+      [is('machines-forget'), null, 'Forgetting a computer…', () => { toast('Forgot a computer. Its conversations stay in the archive.'); return reload() }, renameBtn],
+      [cfg_('set-machine'), renameBtn, 'Renaming…', () => { toast('Renamed. The next backup uses the new name.'); return reload() }],
+      [cfg_('work'), slot('work'), 'Changing work folders…', async () => { await reload(); toast(cfg.workOn ? 'Backing up the folders Claude works in.' : 'Stopped backing up the folders Claude works in.') }],
+      [cfg_('work-placement'), null, 'Saving…', () => { toast('Saved where the other computers\' work folders go.'); return reload() }, slot('work')],
+      [cfg_('exclude-folder'), slot('exclude'), 'Excluding a folder…', () => { toast('Excluded the folder.'); return reload() }],
+      [cfg_('unexclude-folder'), null, 'Including a folder again…', () => { toast('Included the folder again.'); return reload() }, slot('exclude')],
+      [is('push', (b) => b.scanHistory), slot('scan-history'), 'Looking through older conversations…',
+        (st) => { toast(`Looked through older conversations and backed up ${plural((st.result && st.result.copied) || 0, 'changed file')}.`); return reload() }],
+      [is('install'), slot('install'), 'Setting up automatic backup…', async () => { pendingEvery = null; toast('Set up automatic backup again. Restart Claude Code to use it.'); await reload(); loadHealth() }],
+      [is('uninstall'), slot('uninstall'), 'Turning off automatic backup…', async () => { toast('Turned off automatic backup. Your archive is kept.'); await reload(); loadHealth() }],
+      [is('import', (b) => b.profileOnly), slot('take-newer'), 'Taking the newer copies…', () => { toast('Took the newer copies. This computer\'s own copies stay in the archive.'); return reload() }],
+      [is('render'), slot('rebuild'), 'Rebuilding pages…', () => { toast('Updated the readable pages.'); return reload() }],
+      [is('backup', (b) => b.dryRun), slot('backup-preview'), 'Counting…', showPreview, null, slot('backup-status')],
+      [is('backup', (b) => !b.dryRun), slot('backup'), 'Creating the backup file…', showBackup, null, slot('backup-status')],
+      [is('open-log'), slot('open-log'), 'Opening the log file…', null],
+      [is('doctor'), slot('full-check'), 'Running the full check…', checked, null, null, checkLine],
+    ]
+    const track0 = () => {
+      for (const [owns, button, doing, done, home, status, onLine] of groups) {
+        const at = button || home
+        track({ owns, button, doing, onLine, signal,
+          status: status || (at && at.closest('section').querySelector('.job-status')),
+          onDone: (st) => { if (!st.ok) { toast(st.error || GENERIC); return reload() } if (done) return done(st) } })
+      }
+    }
+
     await load()
+    track0()
 
     renameBtn.addEventListener('click', rename)
     nameInput.addEventListener('input', () => { renameBtn.disabled = !nameInput.value.trim() || nameInput.value.trim() === me })
@@ -520,9 +581,8 @@ register('settings', {
 
     slot('backup-preview').addEventListener('click', async (e) => {
       const btn = e.currentTarget
-      const st = await run(btn, 'backup', { dryRun: true }, 'Counting…')
-      const r = st && st.result
-      if (r) slot('backup-result').textContent = `${plural(r.files, 'file')}, ${plural(r.transcripts, 'conversation')}`
+      const st = await run(btn, 'backup', { dryRun: true }, 'Counting…', { status: slot('backup-status') })
+      if (st) showPreview(st)
     })
     slot('backup').addEventListener('click', async (e) => {
       const btn = e.currentTarget
@@ -530,33 +590,16 @@ register('settings', {
       const start = list && (list.entries || []).some((f) => f.name === 'claude-backups') ? home + sep + 'claude-backups' : home
       const dir = await chooseFolder({ title: 'Choose where to save the backup file', start })
       if (!dir) return
-      const st = await run(btn, 'backup', { out: dir }, 'Creating the backup file…')
-      if (!st) return
-      toast(`Created backup file ${((st.result && st.result.target) || '').split(/[\\/]/).pop()}.`)
+      const st = await run(btn, 'backup', { out: dir }, 'Creating the backup file…', { status: slot('backup-status') })
+      if (st) showBackup(st)
     })
 
     slot('open-log').addEventListener('click', (e) => run(e.currentTarget, 'open-log', {}, 'Opening the log file…'))
     // The full check is doctor with every check, as a job (Ruling P54); its report shows
     // where the log was until the page is read again.
     slot('full-check').addEventListener('click', async (e) => {
-      const btn = e.currentTarget, status = btn.closest('section').querySelector('.job-status')
-      btn.setAttribute('aria-disabled', 'true')
-      status.textContent = 'Running the full check…'
-      let st = null
-      try {
-        const { id } = await api.run('doctor', {})
-        pre.textContent = ''
-        st = await follow(id, { signal, onLine: (s) => { pre.append(s + '\n'); pre.scrollTop = pre.scrollHeight } })
-      } catch (err) {
-        toast(plain(err))
-      }
-      btn.removeAttribute('aria-disabled')
-      status.textContent = ''
-      if (!st) return
-      if (!st.ok) return toast(st.error || GENERIC)
-      const r = st.result || {}
-      toast(r.failures || r.warnings ? `Full check done: ${plural(r.failures, 'problem')} and ${plural(r.warnings, 'warning')}. Its report is in the log box.`
-        : 'Full check done: everything is in order.')
+      const st = await run(e.currentTarget, 'doctor', {}, 'Running the full check…', { onLine: checkLine })
+      if (st) checked(st)
     })
 
     slot('about').replaceChildren(`claude-sessions ${v.version}. `,
@@ -572,10 +615,12 @@ register('settings', {
         const res = await fetch('/api/stop', { method: 'POST', credentials: 'same-origin', headers: { 'X-CS-Token': TOKEN } })
         if (res.ok) r = await res.json()
       } catch { /* told below */ }
+      const lost = r && Array.isArray(r.dropped) ? r.dropped : []
+      const dropped = `${lost.length} waiting actions were not run: ${lost.join(', ')}.`
       if (r && r.stopping === 'after') {
-        note.textContent = `Stopping after ${r.label} finishes.`
+        note.textContent = `Stopping after ${r.label} finishes.` + (lost.length ? ' ' + dropped : '')
       } else if (r && r.stopping === 'now') {
-        note.textContent = 'Stopping now.'
+        note.textContent = lost.length ? 'Stopped. ' + dropped : 'Stopping now.'
         // The first request that finds no panel shows the stopped notice.
         const gone = () => api.get('/api/state').then(() => { if (!signal.aborted) setTimeout(gone, 1000) }, () => {})
         setTimeout(gone, 300)
