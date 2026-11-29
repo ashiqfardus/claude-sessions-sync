@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ashiqfardus/claude-sessions-sync/internal/panel"
 	"github.com/ashiqfardus/claude-sessions-sync/internal/render"
 	"github.com/ashiqfardus/claude-sessions-sync/internal/rewrite"
 )
@@ -316,7 +317,7 @@ const (
 )
 
 // apiRun starts the action /api/run/<name> names, with the request's body, and answers
-// {"id"}, or with ?wait=1 the job's final State, its lines and result included: that
+// {id, state, position}, or with ?wait=1 the job's final State, its lines and result included: that
 // is for tests and scripts, the page reads lines from /api/jobs/events.
 func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/api/run/")
@@ -360,7 +361,20 @@ func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, j.Wait()) // the full State, every line included
 		return
 	}
-	sendJSON(w, map[string]string{"id": j.Summary().ID})
+	sum := j.Summary()
+	sendJSON(w, map[string]any{"id": sum.ID, "state": sum.State, "position": sum.Position})
+}
+
+// apiRemove takes a waiting job out of line. A started job has no safe cancel.
+func (u *uiServer) apiRemove(w http.ResponseWriter, r *http.Request) {
+	switch err := u.jobs.Remove(r.URL.Query().Get("id")); {
+	case err == nil:
+		sendJSON(w, map[string]bool{"removed": true})
+	case errors.Is(err, panel.ErrStarted):
+		sendStatus(w, http.StatusConflict, map[string]string{"error": "It has already started, so it runs to the end."})
+	default:
+		sendStatus(w, http.StatusNotFound, map[string]string{"error": "That action is no longer in line."})
+	}
 }
 
 // onlyLooks reports whether a body asks only to look: a dry run, or a config action

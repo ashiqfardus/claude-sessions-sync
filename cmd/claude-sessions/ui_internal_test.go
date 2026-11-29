@@ -600,8 +600,8 @@ func TestUIStateAndLog(t *testing.T) {
 	cookie := login(t, u)
 
 	_, body := send(t, u, http.MethodGet, u.url("/api/state"), cookie)
-	want := fmt.Sprintf(`{"version":%q,"machine":%q,"fromShortcut":true,"stopping":false,"job":null}`, version, machineName())
-	if strings.TrimSpace(body) != want {
+	want := fmt.Sprintf(`{"version":%q,"machine":%q,"fromShortcut":true,"stopping":false,"job":null,"queue":[],"recent":[],"now":"`, version, machineName())
+	if !strings.HasPrefix(body, want) {
 		t.Errorf("/api/state = %s, want %s", body, want)
 	}
 	if _, body := send(t, u, http.MethodGet, u.url("/api/jobs/current"), cookie); strings.TrimSpace(body) != "null" {
@@ -725,5 +725,111 @@ func TestReadPageHasNoLinkOut(t *testing.T) {
 	}
 	if again, _ := os.ReadFile(pagePath(dest, qbWeb, qZipped)); string(again) != string(stored) {
 		t.Error("the archive's page was changed")
+	}
+}
+
+// holdAction registers a temporary action that runs until the returned func is called.
+func holdAction(t *testing.T, name string) func() {
+	t.Helper()
+	release := make(chan struct{})
+	var once sync.Once
+	uiActions[name] = uiAction{Label: name,
+		Run:    func(*uiServer, json.RawMessage, streams) (any, error) { <-release; return nil, nil },
+		decode: func(json.RawMessage) error { return nil }}
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(func() { free(); delete(uiActions, name) })
+	return free
+}
+
+type placed struct {
+	ID       string `json:"id"`
+	State    string `json:"state"`
+	Position int    `json:"position"`
+}
+
+func runPlaced(t *testing.T, u *uiServer, cookie, name string) placed {
+	t.Helper()
+	resp, body := send(t, u, http.MethodPost, u.url("/api/run/"+name), cookie)
+	var p placed
+	if resp.StatusCode != http.StatusOK || json.Unmarshal([]byte(body), &p) != nil {
+		t.Fatalf("run %s gave %d %s", name, resp.StatusCode, body)
+	}
+	return p
+}
+
+func TestRunAnswersPlaceInLine(t *testing.T) {
+	u := newTestUI(t, uiOpts{})
+	runUI(t, u)
+	cookie := login(t, u)
+	holdAction(t, "hold-a")
+	holdAction(t, "hold-b")
+	if a := runPlaced(t, u, cookie, "hold-a"); a.ID == "" || a.Position != 0 {
+		t.Errorf("first run answered %+v", a)
+	}
+	if b := runPlaced(t, u, cookie, "hold-b"); b.ID == "" || b.State != "waiting" || b.Position != 1 {
+		t.Errorf("second run answered %+v, want waiting at 1", b)
+	}
+}
+
+func TestStateListsQueueAndRecent(t *testing.T) {
+	u := newTestUI(t, uiOpts{})
+	runUI(t, u)
+	cookie := login(t, u)
+	freeA, freeB := holdAction(t, "hold-a"), holdAction(t, "hold-b")
+	a, b := runPlaced(t, u, cookie, "hold-a"), runPlaced(t, u, cookie, "hold-b")
+	var st struct {
+		Job    *panel.Summary
+		Queue  []panel.Summary
+		Recent []panel.Summary
+		Now    string
+	}
+	getJSON(t, u, cookie, "/api/state", &st)
+	if len(st.Queue) != 2 || st.Queue[0].ID != a.ID || st.Queue[1].ID != b.ID || st.Job == nil || st.Job.ID != a.ID {
+		t.Fatalf("queue %+v job %+v", st.Queue, st.Job)
+	}
+	freeA()
+	freeB()
+	waitUntil(t, "both to end", func() bool { return !u.jobs.Busy() })
+	getJSON(t, u, cookie, "/api/state", &st)
+	if len(st.Recent) != 2 || st.Recent[0].ID != b.ID || st.Recent[1].ID != a.ID || st.Job != nil {
+		t.Errorf("recent %+v job %+v", st.Recent, st.Job)
+	}
+	if _, err := time.Parse(time.RFC3339, st.Now); err != nil {
+		t.Errorf("now %q: %v", st.Now, err)
+	}
+}
+
+func TestRemoveEndpoint(t *testing.T) {
+	u := newTestUI(t, uiOpts{})
+	runUI(t, u)
+	cookie := login(t, u)
+	holdAction(t, "hold-a")
+	holdAction(t, "hold-b")
+	a, b := runPlaced(t, u, cookie, "hold-a"), runPlaced(t, u, cookie, "hold-b")
+	for _, c := range []struct {
+		id, cookie string
+		code       int
+		want       string
+	}{
+		{b.ID, "", http.StatusForbidden, ""},
+		{a.ID, cookie, http.StatusConflict, "It has already started, so it runs to the end."},
+		{"j-nope", cookie, http.StatusNotFound, "That action is no longer in line."},
+		{b.ID, cookie, http.StatusOK, `"removed":true`},
+	} {
+		resp, body := send(t, u, http.MethodPost, u.url("/api/jobs/remove?id="+c.id), c.cookie)
+		if resp.StatusCode != c.code || !strings.Contains(body, c.want) {
+			t.Errorf("remove %s gave %d %s, want %d %q", c.id, resp.StatusCode, body, c.code, c.want)
+		}
+	}
+}
+
+func TestRunAfterStopIs409(t *testing.T) {
+	u := newTestUI(t, uiOpts{})
+	runUI(t, u)
+	cookie := login(t, u)
+	holdAction(t, "hold-a")
+	u.jobs.Close()
+	if resp, body := send(t, u, http.MethodPost, u.url("/api/run/hold-a"), cookie); resp.StatusCode != http.StatusConflict {
+		t.Errorf("run after Close gave %d %s", resp.StatusCode, body)
 	}
 }

@@ -321,8 +321,9 @@ func launchKey(pf panelFile) (string, bool) {
 func replaceOtherVersion(pf panelFile, key string) (stopped bool, note string) {
 	c := panelClient{port: pf.Port}
 	var st struct {
-		Version string         `json:"version"`
-		Job     *panel.Summary `json:"job"`
+		Version string          `json:"version"`
+		Job     *panel.Summary  `json:"job"`
+		Queue   []panel.Summary `json:"queue"`
 	}
 	// Only an older panel is replaced. Two builds that disagree - a package manager
 	// updated the one on PATH but not the shortcut's - would otherwise stop each
@@ -335,6 +336,9 @@ func replaceOtherVersion(pf panelFile, key string) (stopped bool, note string) {
 	}
 	if st.Job != nil {
 		return false, busy(st.Job.Label)
+	}
+	if len(st.Queue) > 0 { // only waiting jobs, none started
+		return false, busy(st.Queue[0].Label)
 	}
 	var stop struct{ Stopping, Label string }
 	if err := c.stop(&stop); err != nil {
@@ -510,6 +514,7 @@ func (u *uiServer) routes() []panel.Route {
 		}},
 		{Method: post, Path: "/api/stop", Handler: u.apiStop},
 		{Method: post, Path: "/api/run/", Prefix: true, Handler: u.apiRun},
+		{Method: post, Path: "/api/jobs/remove", Handler: u.apiRemove},
 		{Method: get, Path: "/api/commands", Handler: func(w http.ResponseWriter, r *http.Request) { sendJSON(w, commandMap) }},
 		{Method: get, Path: "/api/jobs/current", Handler: func(w http.ResponseWriter, r *http.Request) { sendJSON(w, currentJob(u.jobs)) }},
 		{Method: get, Path: "/api/jobs/events", Handler: u.jobs.ServeEvents},
@@ -540,10 +545,11 @@ func sendStatus(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// currentJob is the head of the queue when it is running or blocked. Queue hides a job
+// removed while blocked, which Current can still give for a moment.
 func currentJob(r *panel.Runner) *panel.Summary {
-	if j := r.Current(); j != nil {
-		s := j.Summary()
-		return &s
+	if q := r.Queue(); len(q) > 0 && (q[0].State == "running" || q[0].State == "blocked") {
+		return &q[0]
 	}
 	return nil
 }
@@ -558,12 +564,15 @@ func (u *uiServer) apiState(w http.ResponseWriter, r *http.Request) {
 	default:
 	}
 	sendJSON(w, struct {
-		Version      string         `json:"version"`
-		Machine      string         `json:"machine"`
-		FromShortcut bool           `json:"fromShortcut"`
-		Stopping     bool           `json:"stopping"`
-		Job          *panel.Summary `json:"job"`
-	}{version, machineName(), u.opts.FromShortcut, stopping, currentJob(u.jobs)})
+		Version      string          `json:"version"`
+		Machine      string          `json:"machine"`
+		FromShortcut bool            `json:"fromShortcut"`
+		Stopping     bool            `json:"stopping"`
+		Job          *panel.Summary  `json:"job"`
+		Queue        []panel.Summary `json:"queue"`
+		Recent       []panel.Summary `json:"recent"`
+		Now          string          `json:"now"`
+	}{version, machineName(), u.opts.FromShortcut, stopping, currentJob(u.jobs), u.jobs.Queue(), u.jobs.Recent(10), time.Now().Format(time.RFC3339)})
 }
 
 // apiStop stops at once with no job running, else when the job ends (Ruling P12).
