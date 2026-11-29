@@ -94,6 +94,8 @@ type uiServer struct {
 	stop     chan struct{} // closed when the panel is to stop
 	stopOnce sync.Once
 
+	testDelay time.Duration // CLAUDE_SESSIONS_PANEL_TEST_DELAY: every action waits this long before it starts
+
 	mu           sync.Mutex
 	lastBeat     time.Time
 	stopAfterJob bool
@@ -112,6 +114,11 @@ func newUIServer(o uiOpts) (*uiServer, error) {
 		return nil, err
 	}
 	u := &uiServer{root: root, opts: o, logf: newLogger(root, true, nil), stop: make(chan struct{})}
+	// Only for checking the page by hand: a real screen's action can be seen running. A
+	// value that is not a Go duration, or not above 0, leaves it off.
+	if d, err := time.ParseDuration(os.Getenv("CLAUDE_SESSIONS_PANEL_TEST_DELAY")); err == nil && d > 0 {
+		u.testDelay = d
+	}
 	u.jobs = panel.NewRunner(plainError, u.logf)
 	if u.panel, err = panel.New(panel.Options{Routes: u.routes(), Logf: u.logf}); err != nil {
 		return nil, err
@@ -482,17 +489,17 @@ func (u *uiServer) idle() bool {
 	return quiet && !u.jobs.Busy()
 }
 
-// stopSoon stops the panel now, or when the running job ends, and gives that job.
-// Runner.Close decides and refuses every later job in one step, so no job starts once
-// the panel is stopping (Ruling P22), and drops the waiting ones. A job that started
-// just after an idle check is waited for like any other.
-func (u *uiServer) stopSoon() *panel.Job {
+// stopSoon stops the panel now, or when the running job ends, and gives that job and
+// the ones it dropped: the waiting ones, and one blocked on the archive lock. Runner.Close
+// decides and refuses every later job in one step, so no job starts once the panel is
+// stopping (Ruling P22). A job that started just after an idle check is waited for like
+// any other.
+func (u *uiServer) stopSoon() (running *panel.Job, dropped []*panel.Job) {
 	removePanelFile(u.root, u.ownPanelFile()) // the next `ui` starts a new panel, not a tab on this one
-	// shortcut: the dropped jobs go unnamed; name them once /api/stop answers with them.
-	j, _ := u.jobs.Close()
+	j, dropped := u.jobs.Close()
 	if j == nil {
 		u.stopOnce.Do(func() { close(u.stop) })
-		return nil
+		return nil, dropped
 	}
 	u.mu.Lock()
 	u.stopAfterJob = true
@@ -501,7 +508,7 @@ func (u *uiServer) stopSoon() *panel.Job {
 		j.Wait()
 		u.stopSoon() // the runner is free now, so this stops it
 	}()
-	return j
+	return j, dropped
 }
 
 func (u *uiServer) routes() []panel.Route {
@@ -575,14 +582,23 @@ func (u *uiServer) apiState(w http.ResponseWriter, r *http.Request) {
 	}{version, machineName(), u.opts.FromShortcut, stopping, currentJob(u.jobs), u.jobs.Queue(), u.jobs.Recent(10), time.Now().Format(time.RFC3339)})
 }
 
-// apiStop stops at once with no job running, else when the job ends (Ruling P12).
-// Shutdown waits for this handler, so the answer is always sent.
+// apiStop stops at once with no job running, else when the job ends (Ruling P12), and
+// names the jobs it dropped, which never ran. Shutdown waits for this handler, so the
+// answer is always sent.
 func (u *uiServer) apiStop(w http.ResponseWriter, r *http.Request) {
-	if j := u.stopSoon(); j != nil {
-		sendJSON(w, map[string]string{"stopping": "after", "label": j.Label()})
-		return
+	j, dropped := u.stopSoon()
+	answer := struct {
+		Stopping string   `json:"stopping"`
+		Label    string   `json:"label,omitempty"` // the running job's, when stopping after it
+		Dropped  []string `json:"dropped"`
+	}{Stopping: "now", Dropped: []string{}}
+	if j != nil {
+		answer.Stopping, answer.Label = "after", j.Label()
 	}
-	sendJSON(w, map[string]string{"stopping": "now"})
+	for _, d := range dropped {
+		answer.Dropped = append(answer.Dropped, d.Label())
+	}
+	sendJSON(w, answer)
 }
 
 // apiLog gives the last 200 lines of this computer's log.

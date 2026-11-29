@@ -431,6 +431,7 @@ func lowerCamel(flag string) string {
 }
 
 type finalState struct {
+	State  string          `json:"state"`
 	OK     bool            `json:"ok"`
 	Error  string          `json:"error"`
 	Lines  []string        `json:"lines"`
@@ -574,12 +575,15 @@ func TestRunRefusesUnknownFields(t *testing.T) {
 	}
 }
 
-// The scheduled sweep holds the lock when the person clicks Back up now: the job fails
-// with the plain sentence, and neither the archive nor the sweep's lock is touched.
+// The scheduled sweep holds the lock when the person clicks Back up now: the job waits
+// for it, then gives up with the plain sentence, and neither the archive nor the sweep's
+// lock is touched.
 func TestRunWhileSweepHoldsLock(t *testing.T) {
 	isolateUI(t)
 	t.Setenv("CLAUDE_SESSIONS_MACHINE", "LAP-1")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	hook(t, &lockWaitEvery, 10*time.Millisecond)
+	hook(t, &lockWaitLimit, 50*time.Millisecond)
 	e := parityFixture(t)
 	lock, err := archive.AcquireLock(e.root)
 	if err != nil {
@@ -621,6 +625,7 @@ func TestDoubleSubmitStartsOneJob(t *testing.T) {
 	isolateUI(t)
 	t.Setenv("CLAUDE_SESSIONS_MACHINE", "LAP-1")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	hook(t, &lockWaitEvery, 10*time.Millisecond) // the prune starts soon after the lock is free
 	e := parityFixture(t)
 	u, cookie := actionPanel(t, e.root)
 	// prune waits for the lock, so the first job is still running when the second POST comes.

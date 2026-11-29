@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ashiqfardus/claude-sessions-sync/internal/archive"
 	"github.com/ashiqfardus/claude-sessions-sync/internal/panel"
 	"github.com/ashiqfardus/claude-sessions-sync/internal/render"
 	"github.com/ashiqfardus/claude-sessions-sync/internal/rewrite"
@@ -26,6 +27,66 @@ type uiAction struct {
 	Changes bool   // a run that changed something writes a UI: line, which Activity shows
 	Run     func(u *uiServer, body json.RawMessage, s streams) (any, error)
 	decode  func(body json.RawMessage) error
+	// Locks reports whether a run with this body takes the archive lock, so the job
+	// waits for the automatic backup instead of failing; nil for an action that never does.
+	Locks func(body json.RawMessage) bool
+}
+
+// lockedWhen gives a with Locks set.
+func (a uiAction) lockedWhen(locks func(body json.RawMessage) bool) uiAction {
+	a.Locks = locks
+	return a
+}
+
+// lockAlways is Locks for an action that takes the lock on every run, a dry run too.
+func lockAlways(json.RawMessage) bool { return true }
+
+// lockWithYes is Locks for clean and prune, which take it only to delete.
+func lockWithYes(body json.RawMessage) bool {
+	var b struct {
+		Yes bool `json:"yes"`
+	}
+	_ = json.Unmarshal(body, &b) // decoded strictly before the job started
+	return b.Yes
+}
+
+// The automatic backup is looked for every lockWaitEvery, for up to lockWaitLimit. Vars,
+// so a test can shorten them.
+var (
+	lockWaitEvery = 5 * time.Second
+	lockWaitLimit = 10 * time.Minute
+)
+
+const lockWaitText = "Waiting for the automatic backup to finish"
+
+// waitForLock calls run once the archive lock is free, showing j as blocked while
+// another run holds it. A run that finds it taken after all, between the look and its
+// own AcquireLock, is waited for again: every locking action takes the lock before it
+// changes anything. After lockWaitLimit it fails with archive.ErrLockHeld. A cancelled
+// ctx, the job removed or dropped while blocked, ends it before run is called.
+func waitForLock(ctx context.Context, j *panel.Job, root string, run func() (any, error)) (any, error) {
+	deadline := time.Now().Add(lockWaitLimit)
+	for {
+		if !archive.LockHeld(root) {
+			j.Unblock()
+			if err := ctx.Err(); err != nil { // removed while blocked: Unblock left it removed
+				return nil, err
+			}
+			res, err := run()
+			if !errors.Is(err, archive.ErrLockHeld) {
+				return res, err
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("waited %v for the archive lock: %w", lockWaitLimit, archive.ErrLockHeld)
+		}
+		j.Block(lockWaitText)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(lockWaitEvery):
+		}
+	}
 }
 
 // action makes a uiAction whose body decodes into B, strictly: a field the command's
@@ -220,7 +281,7 @@ var uiActions = map[string]uiAction{
 	"push": action("Back up now", true, func(u *uiServer, b pushBody, s streams) (any, error) {
 		// Never Quiet (Ruling P35): a quiet push's watchdog exits the process.
 		return runPush(s, u.root, "", pushOpts{DryRun: b.DryRun, ScanHistory: b.ScanHistory})
-	}),
+	}).lockedWhen(lockAlways),
 	"import": action("Bring in work from another computer", true, func(u *uiServer, b importBody, s streams) (any, error) {
 		res, err := runImport(s, importOpts{ClaudeDir: u.root, SearchRoot: expandHome(b.SearchRoot), Depth: b.Depth,
 			DryRun: b.DryRun, BareName: b.IncludeBareName, Update: b.Update, UpdateProfile: b.UpdateProfile,
@@ -229,15 +290,15 @@ var uiActions = map[string]uiAction{
 			return res.Profile, err
 		}
 		return res.Rows, err
-	}),
+	}).lockedWhen(lockAlways),
 	"pull": action("Bring in work from another computer", true, func(u *uiServer, b pullBody, s streams) (any, error) {
 		return runPull(s, pullOpts{ClaudeDir: u.root, DryRun: b.DryRun, Update: b.Update,
 			UpdateProfile: b.UpdateProfile, NoPlugins: b.NoPlugins, NoWork: b.NoWork})
-	}),
+	}).lockedWhen(lockAlways),
 	"restore": action("Bring in from a folder", true, func(u *uiServer, b restoreBody, s streams) (any, error) {
 		return runRestore(s, restoreCmdOpts{ClaudeDir: u.root, Source: expandHome(b.Source), ProjectPath: expandHome(b.ProjectPath),
 			RewriteFrom: expandHome(b.RewriteFrom), BareName: b.IncludeBareName, DryRun: b.DryRun, Update: b.Update})
-	}),
+	}).lockedWhen(lockAlways),
 	"render": action("Readable pages", true, func(u *uiServer, b renderBody, s streams) (any, error) {
 		// Split as the CLI splits its comma-separated flags.
 		return runRender(s, renderOpts{ClaudeDir: u.root, Force: b.Force,
@@ -255,7 +316,7 @@ var uiActions = map[string]uiAction{
 			u.mu.Unlock()
 		}
 		return res, err
-	}),
+	}).lockedWhen(lockWithYes),
 	"prune": action("Delete old conversations", true, func(u *uiServer, b pruneBody, s streams) (any, error) {
 		o := pruneOpts{ClaudeDir: u.root, Projects: b.Projects, IDs: b.IDs, Yes: b.Yes}
 		if b.OlderThanDays != 0 {
@@ -263,11 +324,11 @@ var uiActions = map[string]uiAction{
 		}
 		// A run that fails partway returns its counts with the error (Ruling P44).
 		return runPrune(s, o)
-	}),
+	}).lockedWhen(lockWithYes),
 	"prune-undo": action("Restore deleted conversations", true, func(u *uiServer, b undoBody, s streams) (any, error) {
 		// Never nil, even with no ids: a nil Undo is a prune, not an undo (Ruling P44).
 		return runPrune(s, pruneOpts{ClaudeDir: u.root, Undo: nonNil(b.IDs)})
-	}),
+	}).lockedWhen(lockAlways),
 	"backup": action("Full backup file", true, func(u *uiServer, b backupBody, s streams) (any, error) {
 		return runBackup(s, backupOpts{ClaudeDir: u.root, Out: expandHome(b.Out), DryRun: b.DryRun})
 	}),
@@ -322,6 +383,9 @@ const (
 func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/api/run/")
 	a, ok := uiActions[name]
+	if !ok && name == "test-sleep" && u.testDelay > 0 {
+		a, ok = testSleep, true
+	}
 	if !ok {
 		sendStatus(w, http.StatusNotFound, map[string]string{"error": badRun})
 		return
@@ -343,9 +407,20 @@ func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 	if name == "push" && onlyLooks(name, body) {
 		label = "Preview backup" // the button's name: the rail says what is running
 	}
-	j, err := u.jobs.Start(name, label, body, func(_ context.Context, log io.Writer) (any, error) {
-		defer u.dropCaches() // whatever it changed, even failing partway, shows on the next read
-		res, err := a.Run(u, body, streams{log, log})
+	var j *panel.Job
+	ready := make(chan struct{}) // closed once Start has returned j: fn may run before
+	j, err = u.jobs.Start(name, label, body, func(ctx context.Context, log io.Writer) (any, error) {
+		<-ready
+		defer u.dropCaches()    // whatever it changed, even failing partway, shows on the next read
+		time.Sleep(u.testDelay) // 0 unless the test variable is set
+		run := func() (any, error) { return a.Run(u, body, streams{log, log}) }
+		var res any
+		var err error
+		if a.Locks != nil && a.Locks(body) {
+			res, err = waitForLock(ctx, j, u.root, run)
+		} else {
+			res, err = run()
+		}
 		if err == nil && a.Changes && !onlyLooks(name, body) {
 			if text := activityText(name, res); text != "" {
 				u.logf("UI: %s", text)
@@ -357,6 +432,7 @@ func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 		sendStatus(w, http.StatusConflict, map[string]string{"error": "The panel is stopping, so it starts nothing new."})
 		return
 	}
+	close(ready)
 	if r.URL.Query().Get("wait") == "1" { // for tests: the page follows the event stream
 		sendJSON(w, j.Wait()) // the full State, every line included
 		return
@@ -364,6 +440,15 @@ func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 	sum := j.Summary()
 	sendJSON(w, map[string]any{"id": sum.ID, "state": sum.State, "position": sum.Position})
 }
+
+// testSleep is the slow action for checking the page by hand, there only while the
+// test variable is set: it waits {"seconds": N} and changes nothing.
+var testSleep = action("test-sleep", false, func(_ *uiServer, b struct {
+	Seconds int `json:"seconds"`
+}, _ streams) (any, error) {
+	time.Sleep(time.Duration(b.Seconds) * time.Second)
+	return nil, nil
+})
 
 // apiRemove takes a waiting job out of line. A started job has no safe cancel.
 func (u *uiServer) apiRemove(w http.ResponseWriter, r *http.Request) {

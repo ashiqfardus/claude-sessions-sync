@@ -514,7 +514,7 @@ func TestStopWaitsForTheJob(t *testing.T) {
 	cookie := login(t, u)
 
 	resp, body := send(t, u, http.MethodPost, u.url("/api/stop"), cookie)
-	if resp.StatusCode != http.StatusOK || strings.TrimSpace(body) != `{"label":"Back up now","stopping":"after"}` {
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(body) != `{"stopping":"after","label":"Back up now","dropped":[]}` {
 		t.Fatalf("/api/stop during a job gave %d %s", resp.StatusCode, body)
 	}
 	if panelFileExists(u.root) {
@@ -547,7 +547,7 @@ func TestStopWhenIdleStopsNow(t *testing.T) {
 	r := runUI(t, u)
 	cookie := login(t, u)
 	resp, body := send(t, u, http.MethodPost, u.url("/api/stop"), cookie)
-	if resp.StatusCode != http.StatusOK || strings.TrimSpace(body) != `{"stopping":"now"}` {
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(body) != `{"stopping":"now","dropped":[]}` {
 		t.Fatalf("/api/stop gave %d %s", resp.StatusCode, body)
 	}
 	r.waitDone(t, 5*time.Second, "Stop with no job")
@@ -731,14 +731,30 @@ func TestReadPageHasNoLinkOut(t *testing.T) {
 // holdAction registers a temporary action that runs until the returned func is called.
 func holdAction(t *testing.T, name string) func() {
 	t.Helper()
-	release := make(chan struct{})
-	var once sync.Once
-	uiActions[name] = uiAction{Label: name,
-		Run:    func(*uiServer, json.RawMessage, streams) (any, error) { <-release; return nil, nil },
-		decode: func(json.RawMessage) error { return nil }}
-	free := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(func() { free(); delete(uiActions, name) })
+	_, free := probeAction(t, name, false)
 	return free
+}
+
+// probeAction is holdAction whose called is closed once the action runs. With locks, it
+// waits for the archive lock as push does.
+func probeAction(t *testing.T, name string, locks bool) (called <-chan struct{}, free func()) {
+	t.Helper()
+	ran, release := make(chan struct{}), make(chan struct{})
+	var ranOnce, once sync.Once
+	a := uiAction{Label: name,
+		Run: func(*uiServer, json.RawMessage, streams) (any, error) {
+			ranOnce.Do(func() { close(ran) })
+			<-release
+			return nil, nil
+		},
+		decode: func(json.RawMessage) error { return nil }}
+	if locks {
+		a.Locks = func(json.RawMessage) bool { return true }
+	}
+	uiActions[name] = a
+	free = func() { once.Do(func() { close(release) }) }
+	t.Cleanup(func() { free(); delete(uiActions, name) })
+	return ran, free
 }
 
 type placed struct {
@@ -749,10 +765,15 @@ type placed struct {
 
 func runPlaced(t *testing.T, u *uiServer, cookie, name string) placed {
 	t.Helper()
-	resp, body := send(t, u, http.MethodPost, u.url("/api/run/"+name), cookie)
+	return runPlacedBody(t, u, cookie, name, "")
+}
+
+func runPlacedBody(t *testing.T, u *uiServer, cookie, name, body string) placed {
+	t.Helper()
+	resp, text := postRun(t, u, cookie, name, body)
 	var p placed
-	if resp.StatusCode != http.StatusOK || json.Unmarshal([]byte(body), &p) != nil {
-		t.Fatalf("run %s gave %d %s", name, resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK || json.Unmarshal([]byte(text), &p) != nil {
+		t.Fatalf("run %s %s gave %d %s", name, body, resp.StatusCode, text)
 	}
 	return p
 }
@@ -831,5 +852,193 @@ func TestRunAfterStopIs409(t *testing.T) {
 	u.jobs.Close()
 	if resp, body := send(t, u, http.MethodPost, u.url("/api/run/hold-a"), cookie); resp.StatusCode != http.StatusConflict {
 		t.Errorf("run after Close gave %d %s", resp.StatusCode, body)
+	}
+}
+
+// lockedPanel runs a panel on a profile whose archive is empty, with the archive lock
+// held as the automatic backup holds it. The lock is looked at every 10 ms.
+func lockedPanel(t *testing.T) (u *uiServer, cookie string, lock *archive.Lock) {
+	t.Helper()
+	root, dest := t.TempDir(), t.TempDir()
+	if err := archive.SaveConfig(root, archive.Config{Destination: dest}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(archive.ProjectsDir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hook(t, &lockWaitEvery, 10*time.Millisecond)
+	lock, err := archive.AcquireLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lock.Release)
+	u = newTestUI(t, uiOpts{ClaudeDir: root})
+	// Runs after the panel's stop: no job reads lockWaitEvery once it is put back.
+	t.Cleanup(func() { waitUntil(t, "the jobs to end", func() bool { return !u.jobs.Busy() }) })
+	runUI(t, u)
+	return u, login(t, u), lock
+}
+
+const lockHeldText = "Another backup or import is running on this computer. Try again in a minute."
+
+func TestLockWaitBlocksThenRuns(t *testing.T) {
+	u, cookie, lock := lockedPanel(t)
+	// A preview takes no lock, so it does not wait for one.
+	if st := runAction(t, u, cookie, "clean", map[string]any{}); !st.OK || st.State != "done" {
+		t.Fatalf("a clean preview with the lock held ended %s: %s", st.State, st.Error)
+	}
+	p := runPlacedBody(t, u, cookie, "clean", `{"yes":true}`)
+	j := u.jobs.Get(p.ID)
+	waitUntil(t, "clean --yes to wait for the lock", func() bool { return j.Summary().State == "blocked" })
+	if s := j.Summary(); s.Wait != "Waiting for the automatic backup to finish" || !s.Running || s.Position != 0 {
+		t.Errorf("the blocked job is %+v", s)
+	}
+	lock.Release()
+	if st := j.Wait(); st.State != "done" || !st.OK {
+		t.Errorf("after the lock was released, clean --yes ended %s: %s", st.State, st.Error)
+	}
+}
+
+func TestLockWaitGivesUp(t *testing.T) {
+	u, cookie, _ := lockedPanel(t)
+	hook(t, &lockWaitLimit, 50*time.Millisecond)
+	start := time.Now()
+	if st := runAction(t, u, cookie, "clean", map[string]any{"yes": true}); st.State != "failed" || st.Error != lockHeldText {
+		t.Errorf("clean --yes behind a held lock ended %s: %q", st.State, st.Error)
+	}
+	if took := time.Since(start); took > 10*time.Second { // clean's own wait for the lock is a minute
+		t.Errorf("gave up after %v, not after the 50ms limit", took)
+	}
+}
+
+func TestLockWaitRetriesARace(t *testing.T) {
+	hook(t, &lockWaitEvery, 10*time.Millisecond)
+	root := t.TempDir() // no lock: it is taken between the check and the run
+	r := panel.NewRunner(plainError, func(string, ...any) {})
+	calls := 0
+	var j *panel.Job
+	ready := make(chan struct{})
+	j, err := r.Start("push", "Back up now", nil, func(ctx context.Context, _ io.Writer) (any, error) {
+		<-ready
+		return waitForLock(ctx, j, root, func() (any, error) {
+			if calls++; calls == 1 {
+				return nil, fmt.Errorf("push: %w", archive.ErrLockHeld)
+			}
+			return "ran", nil
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(ready)
+	if st := j.Wait(); st.State != "done" || st.Result != "ran" || calls != 2 {
+		t.Errorf("ended %s with %v after %d runs: %s", st.State, st.Result, calls, st.Error)
+	}
+}
+
+// Only a run that takes the archive lock waits for it: a preview of clean or prune
+// takes none.
+func TestLockWaitOnlyForLockingRuns(t *testing.T) {
+	for _, c := range []struct {
+		name, body string
+		want       bool
+	}{
+		{"push", `{}`, true}, {"push", `{"dryRun":true}`, true},
+		{"import", `{"dryRun":true}`, true}, {"import", `{"profileOnly":true}`, true},
+		{"pull", `{"dryRun":true}`, true}, {"restore", `{"dryRun":true}`, true},
+		{"clean", `{}`, false}, {"clean", `{"yes":true}`, true},
+		{"prune", `{"ids":["x"]}`, false}, {"prune", `{"ids":["x"],"yes":true}`, true},
+		{"prune-undo", `{"ids":["x"]}`, true},
+		{"render", `{}`, false}, {"backup", `{}`, false}, {"doctor", `{}`, false},
+		{"config", `{"action":"exclude-folder","args":["/x"]}`, false},
+	} {
+		a := uiActions[c.name]
+		if got := a.Locks != nil && a.Locks(json.RawMessage(c.body)); got != c.want {
+			t.Errorf("%s %s waits for the lock: %v, want %v", c.name, c.body, got, c.want)
+		}
+	}
+}
+
+func TestStopDropsBlockedJob(t *testing.T) {
+	u, cookie, lock := lockedPanel(t)
+	called, _ := probeAction(t, "lock-probe", true)
+	holdAction(t, "hold-b")
+	a := runPlaced(t, u, cookie, "lock-probe")
+	j := u.jobs.Get(a.ID)
+	waitUntil(t, "the probe to wait for the lock", func() bool { return j.Summary().State == "blocked" })
+	b := runPlaced(t, u, cookie, "hold-b")
+
+	resp, body := send(t, u, http.MethodPost, u.url("/api/stop"), cookie)
+	if want := `{"stopping":"now","dropped":["lock-probe","hold-b"]}`; resp.StatusCode != http.StatusOK || strings.TrimSpace(body) != want {
+		t.Fatalf("/api/stop with a blocked job and a waiting one gave %d %s, want %s", resp.StatusCode, body, want)
+	}
+	lock.Release()
+	if st := j.Wait(); st.State != "removed" || st.OK || st.Error != "" {
+		t.Errorf("the blocked job ended as %+v", st.Summary)
+	}
+	if s := u.jobs.Get(b.ID).Summary(); s.State != "removed" {
+		t.Errorf("the waiting job ended %s", s.State)
+	}
+	select {
+	case <-called:
+		t.Error("the blocked job ran after Stop dropped it")
+	default:
+	}
+	if archive.LockHeld(u.root) {
+		t.Error("the lock is held after Stop")
+	}
+}
+
+func TestStopAfterRunning(t *testing.T) {
+	u := newTestUI(t, uiOpts{})
+	r := runUI(t, u)
+	cookie := login(t, u)
+	freeA := holdAction(t, "hold-a")
+	holdAction(t, "hold-b")
+	runPlaced(t, u, cookie, "hold-a")
+	b := runPlaced(t, u, cookie, "hold-b")
+
+	resp, body := send(t, u, http.MethodPost, u.url("/api/stop"), cookie)
+	if want := `{"stopping":"after","label":"hold-a","dropped":["hold-b"]}`; resp.StatusCode != http.StatusOK || strings.TrimSpace(body) != want {
+		t.Fatalf("/api/stop with a running job and a waiting one gave %d %s, want %s", resp.StatusCode, body, want)
+	}
+	if s := u.jobs.Get(b.ID).Summary(); s.State != "removed" {
+		t.Errorf("the waiting job is %s after Stop", s.State)
+	}
+	freeA()
+	r.waitDone(t, 5*time.Second, "the running job ended")
+}
+
+func TestTestHookOffByDefault(t *testing.T) {
+	t.Setenv("CLAUDE_SESSIONS_PANEL_TEST_DELAY", "")
+	u := newTestUI(t, uiOpts{})
+	runUI(t, u)
+	if resp, body := postRun(t, u, login(t, u), "test-sleep", `{"seconds":0}`); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("test-sleep without the test variable gave %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestTestHookDelays(t *testing.T) {
+	t.Setenv("CLAUDE_SESSIONS_PANEL_TEST_DELAY", "200ms")
+	u := newTestUI(t, uiOpts{})
+	runUI(t, u)
+	cookie := login(t, u)
+	called, free := probeAction(t, "probe", false)
+	start := time.Now()
+	p := runPlaced(t, u, cookie, "probe")
+	if s := u.jobs.Get(p.ID).Summary(); s.State != "running" {
+		t.Errorf("a delayed job is %s, want running", s.State)
+	}
+	select {
+	case <-called:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the delayed action never ran")
+	}
+	if took := time.Since(start); took < 200*time.Millisecond {
+		t.Errorf("the action ran %v after it was asked for, before the 200ms delay", took)
+	}
+	free()
+	if st := runAction(t, u, cookie, "test-sleep", map[string]any{"seconds": 0}); !st.OK || st.State != "done" {
+		t.Errorf("test-sleep with the test variable ended %s: %s", st.State, st.Error)
 	}
 }
