@@ -86,6 +86,22 @@ func withFingerprint(t *testing.T, root, action string, body map[string]any) map
 	return out
 }
 
+// A preview is named for looking, a delete for deleting, in the answer the toast and Recent show.
+func TestPreviewLabelsAreLookLabels(t *testing.T) {
+	claudeDir, _ := pruneFixture(t)
+	u, cookie := actionPanel(t, claudeDir)
+	for _, c := range []struct{ action, body, want string }{
+		{"prune", `{"ids":["` + oldWeb + `"]}`, "Preview deleting conversations"},
+		{"clean", `{}`, "Check duplicate copies"},
+		{"backup", `{"dryRun":true}`, "Preview backup file"},
+	} {
+		if got := runPlacedBody(t, u, cookie, c.action, c.body).Label; got != c.want {
+			t.Errorf("%s %s labelled %q, want %q", c.action, c.body, got, c.want)
+		}
+		waitUntil(t, "idle", func() bool { return !u.jobs.Busy() })
+	}
+}
+
 // A panel delete with no preview fingerprint is refused, and deletes nothing.
 func TestPanelDeleteWithoutFingerprintIsRefused(t *testing.T) {
 	claudeDir, dest := pruneFixture(t)
@@ -98,6 +114,8 @@ func TestPanelDeleteWithoutFingerprintIsRefused(t *testing.T) {
 		{"prune", `{"ids":["` + oldWeb + `"],"yes":true}`},
 		{"prune", `{"ids":["` + oldWeb + `"],"yes":true,"expect":[]}`},
 		{"prune", `{"olderThanDays":30,"yes":true}`},
+		{"prune", `{"ids":["` + oldWeb + `"],"yes":true,"expect":[{"id":"someone-else"}]}`},
+		{"prune", `{"ids":["` + oldWeb + `","` + oldWeb + `x"],"yes":true,"expect":[{"id":"` + oldWeb + `"}]}`},
 		{"clean", `{"yes":true}`},
 		{"clean", `{"yes":true,"planHash":""}`},
 	} {

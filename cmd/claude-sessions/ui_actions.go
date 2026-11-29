@@ -177,6 +177,9 @@ type (
 		Yes           bool          `json:"yes"`
 		Expect        []pruneExpect `json:"expect"` // the preview's list, to delete only what it showed
 	}
+	keepResult struct {
+		Kept int `json:"kept"`
+	}
 	keepBody struct {
 		IDs []string `json:"ids"`
 	}
@@ -262,7 +265,7 @@ func (b *cleanBody) check() error {
 }
 
 func (b *pruneBody) check() error {
-	if b.Yes && len(b.Expect) == 0 {
+	if b.Yes && !sameIDs(b.IDs, b.Expect) {
 		return errPreviewAgain
 	}
 	for _, p := range b.Projects {
@@ -271,6 +274,26 @@ func (b *pruneBody) check() error {
 		}
 	}
 	return nil
+}
+
+// sameIDs is whether the ids and the preview's list name the same conversations, as prune
+// lower-cases them: a delete must be of what the preview showed, nothing more.
+func sameIDs(ids []string, expect []pruneExpect) bool {
+	if len(ids) == 0 || len(ids) != len(expect) {
+		return false
+	}
+	seen := map[string]int{}
+	for _, id := range ids {
+		seen[strings.ToLower(id)]++
+	}
+	for _, e := range expect {
+		id := strings.ToLower(e.ID)
+		if seen[id] == 0 {
+			return false
+		}
+		seen[id]--
+	}
+	return true
 }
 
 func (b *configBody) check() error {
@@ -341,7 +364,7 @@ var uiActions = map[string]uiAction{
 		}
 		return res, err
 	}).lockedWhen(lockWithYes),
-	"prune": action("Delete old conversations", true, func(u *uiServer, b pruneBody, s streams) (any, error) {
+	"prune": action("Delete conversations", true, func(u *uiServer, b pruneBody, s streams) (any, error) {
 		o := pruneOpts{ClaudeDir: u.root, Projects: b.Projects, IDs: b.IDs, Yes: b.Yes, Expect: b.Expect}
 		if b.OlderThanDays != 0 {
 			o.OlderThan = fmt.Sprintf("%dd", b.OlderThanDays) // runPrune refuses one below 1
@@ -363,7 +386,7 @@ var uiActions = map[string]uiAction{
 			}
 			kept++
 		}
-		return map[string]int{"kept": kept}, nil
+		return keepResult{Kept: kept}, nil
 	}),
 	"backup": action("Full backup file", true, func(u *uiServer, b backupBody, s streams) (any, error) {
 		return runBackup(s, backupOpts{ClaudeDir: u.root, Out: expandHome(b.Out), DryRun: b.DryRun})
@@ -440,8 +463,8 @@ func (u *uiServer) apiRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	label := a.Label
-	if name == "push" && onlyLooks(name, body) {
-		label = "Preview backup" // the button's name: the rail says what is running
+	if l, ok := lookLabels[name]; ok && (onlyLooks(name, body) || (name == "clean" || name == "prune") && !lockWithYes(body)) {
+		label = l // a look-only run is not named after what its button then does
 	}
 	var j *panel.Job
 	ready := make(chan struct{}) // closed once Start has returned j: fn may run before
@@ -509,6 +532,13 @@ func onlyLooks(name string, body json.RawMessage) bool {
 	}
 	_ = json.Unmarshal(body, &b) // decoded strictly before the job started
 	return b.DryRun || name == "config" && (b.Action == "show" || len(b.Args) == 0)
+}
+
+// lookLabels is an action's name while it only looks, so a preview never reads as the deletion.
+var lookLabels = map[string]string{
+	"push": "Preview backup", "clean": "Check duplicate copies", "prune": "Preview deleting conversations",
+	"import": "Preview bringing in", "pull": "Preview bringing in",
+	"restore": "Preview filing from a folder", "backup": "Preview backup file",
 }
 
 // configActivity is what a config action changed, as Activity says it.
@@ -593,6 +623,10 @@ func activityText(name string, result any) string {
 		return "Forgot the computer " + r.Forgot
 	case configResult:
 		return configActivity[r.Action]
+	case keepResult:
+		if r.Kept > 0 {
+			return configActivity["keep"]
+		}
 	}
 	return ""
 }

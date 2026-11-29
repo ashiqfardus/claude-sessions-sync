@@ -1025,6 +1025,9 @@ func TestKeepActionManyIDs(t *testing.T) {
 	if got := kept(); len(got) != 3 {
 		t.Fatalf("kept %v, want all three", got)
 	}
+	if log := mustReadFile(t, filepath.Join(e.root, "session-sync.log")); !strings.Contains(log, "  UI: Added to Never delete") {
+		t.Errorf("Activity has no line for the keep: %s", log)
+	}
 }
 
 func TestKeepActionStopsAtABadID(t *testing.T) {

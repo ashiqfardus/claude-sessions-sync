@@ -1048,7 +1048,7 @@ func TestTestHookDelays(t *testing.T) {
 // Stop while a locking job runs but has not yet looked at the lock answers "after";
 // when the job then finds the lock held, it is dropped at once and the panel stops.
 func TestStopDropsAJobThatBlocksAfterIt(t *testing.T) {
-	t.Setenv("CLAUDE_SESSIONS_PANEL_TEST_DELAY", "500ms") // holds the job just before its look at the lock
+	t.Setenv("CLAUDE_SESSIONS_PANEL_TEST_DELAY", "2s") // holds the job just before its look at the lock
 	u, cookie, _ := lockedPanel(t)
 	called, _ := probeAction(t, "lock-probe", true)
 	j := u.jobs.Get(runPlaced(t, u, cookie, "lock-probe").ID)
